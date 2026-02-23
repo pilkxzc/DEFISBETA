@@ -1,0 +1,2768 @@
+const { app, BrowserWindow, BrowserView, ipcMain, session, net, webContents, Menu, clipboard, shell } = require('electron');
+const path   = require('path');
+const fs     = require('fs');
+const AdmZip = require('adm-zip');
+
+// ── Linux GPU / VSync workarounds (must be before app.whenReady) ──
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch('disable-gpu-vsync');
+app.commandLine.appendSwitch('disable-features',
+    'VaapiVideoDecoder,VaapiVideoEncoder,ExtensionsMenuAccessControl');
+
+const CHROME_HEIGHT    = 90;
+const NOTEPAD_WIDTH    = 380;
+const FIND_BAR_HEIGHT  = 44;
+const ENGINES = {
+    google:     q => `https://www.google.com/search?q=${encodeURIComponent(q)}`,
+    duckduckgo: q => `https://duckduckgo.com/?q=${encodeURIComponent(q)}`,
+    bing:       q => `https://www.bing.com/search?q=${encodeURIComponent(q)}`,
+};
+
+// ── API client ────────────────────────────────────────────────────
+const api        = require('./api-client');
+const agentModule = require('./defis-agent');
+
+// ── Chrome Extensions ─────────────────────────────────────────────
+// Extensions are downloaded once and cached in userData/defis-extensions/{id}/
+// Each profile session loads its own set of enabled extensions.
+
+let EXTENSIONS_DIR; // set after app.whenReady in startApp()
+
+// Extract CRX3 → returns Buffer of ZIP data
+function crx3ToZip(buf) {
+    if (buf.toString('ascii', 0, 4) !== 'Cr24') throw new Error('Not a CRX3 file');
+    const headerSize = buf.readUInt32LE(8);
+    return buf.slice(12 + headerSize); // ZIP starts here
+}
+
+// Resolve Chrome extension i18n placeholders: "__MSG_foo__" → real string
+// Reads from _locales/{locale}/messages.json in the extension directory
+function resolveI18nString(str, extDir, defaultLocale) {
+    if (!str || !str.startsWith('__MSG_')) return str;
+    const key = str.slice(6, -2); // "__MSG_appName__" → "appName"
+    for (const locale of [defaultLocale, 'en', 'uk', 'ru'].filter(Boolean)) {
+        try {
+            const msgs = JSON.parse(
+                fs.readFileSync(path.join(extDir, '_locales', locale, 'messages.json'), 'utf8')
+            );
+            // messages.json keys are case-insensitive per the spec
+            const found = Object.keys(msgs).find(k => k.toLowerCase() === key.toLowerCase());
+            if (found && msgs[found]?.message) return msgs[found].message;
+        } catch {}
+    }
+    return key; // fallback: show just the key without __MSG_..__ markers
+}
+
+// Patch a downloaded extension's manifest.json for Electron 28 / Chromium 120.
+//
+// Rules for Electron 28:
+//   MV2 — URL patterns ARE allowed in permissions[]
+//   MV3 — URL patterns MUST go in host_permissions[], NOT in permissions[]
+//         (Chromium 120 rejects URL patterns in permissions[] for MV3)
+// Chrome-specific permissions that Electron/Chromium doesn't recognise as valid manifest entries.
+// ext-preload.js already stubs the JS APIs; stripping them from the manifest silences warnings.
+const ELECTRON_UNSUPPORTED_PERMS = new Set([
+    'identity', 'enterprise.platformKeys', 'fileBrowserHandler', 'gcm',
+    'platformKeys', 'vpnProvider', 'certificateProvider', 'webAuthenticationProxy',
+]);
+
+function patchExtensionManifest(extDir) {
+    const manifestPath = path.join(extDir, 'manifest.json');
+    try {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        let changed = false;
+        const mv = manifest.manifest_version || 2;
+
+        if (!Array.isArray(manifest.permissions)) manifest.permissions = [];
+
+        // Strip Chrome-only / unsupported named permissions (all MV versions).
+        // Electron doesn't know these permission names and logs an ExtensionLoadWarning.
+        {
+            const before = manifest.permissions.length;
+            manifest.permissions = manifest.permissions.filter(p => !ELECTRON_UNSUPPORTED_PERMS.has(p));
+            if (manifest.permissions.length !== before) changed = true;
+        }
+
+        // Strip URL patterns from permissions[] for MV3 (Chromium 120 rejects them)
+        if (mv === 3) {
+            const before = manifest.permissions.length;
+            manifest.permissions = manifest.permissions.filter(p => !/[/*]/.test(p) && p !== '<all_urls>');
+            if (manifest.permissions.length !== before) changed = true;
+        }
+
+        // For MV2 add URL patterns to permissions[]
+        if (mv === 2) {
+            const permsSet = new Set(manifest.permissions);
+            for (const p of ['http://*/*', 'https://*/*', '*://*/*']) {
+                if (!permsSet.has(p)) { manifest.permissions.push(p); changed = true; }
+            }
+            // remove stale <all_urls> if present (also causes warnings in some Electron builds)
+            const before = manifest.permissions.length;
+            manifest.permissions = manifest.permissions.filter(p => p !== '<all_urls>');
+            if (manifest.permissions.length !== before) changed = true;
+        }
+
+        // MV3 — host_permissions is the right place; <all_urls> IS valid here
+        if (mv === 3) {
+            if (!Array.isArray(manifest.host_permissions)) manifest.host_permissions = [];
+            const hpSet = new Set(manifest.host_permissions);
+            if (!hpSet.has('<all_urls>')) {
+                manifest.host_permissions.unshift('<all_urls>');
+                changed = true;
+            }
+        }
+
+        // optional_permissions[] — strip unsupported names + URL patterns.
+        // URL patterns are redundant once host_permissions has <all_urls>.
+        if (Array.isArray(manifest.optional_permissions)) {
+            const before = manifest.optional_permissions.length;
+            manifest.optional_permissions = manifest.optional_permissions.filter(
+                p => !ELECTRON_UNSUPPORTED_PERMS.has(p) && !/[/*]/.test(p) && p !== '<all_urls>'
+            );
+            if (manifest.optional_permissions.length !== before) changed = true;
+        }
+
+        // optional_host_permissions[] — when host_permissions already grants <all_urls>,
+        // every entry here is redundant and Chromium logs a warning. Clear URL patterns.
+        if (mv === 3 && Array.isArray(manifest.optional_host_permissions)) {
+            const hpSet = new Set(manifest.host_permissions || []);
+            if (hpSet.has('<all_urls>')) {
+                const before = manifest.optional_host_permissions.length;
+                manifest.optional_host_permissions = manifest.optional_host_permissions.filter(
+                    p => !/[/*]/.test(p) && p !== '<all_urls>'
+                );
+                if (manifest.optional_host_permissions.length !== before) changed = true;
+            }
+        }
+
+        // content_scripts — ensure they run on all http/https pages (but NOT file://)
+        // Using <all_urls> matches file:// URLs too, causing extension content scripts to
+        // be injected into the main BrowserWindow (index.html) and producing SyntaxErrors.
+        // Replace <all_urls> / *://*/* with the explicit https + http patterns only.
+        if (Array.isArray(manifest.content_scripts)) {
+            for (const cs of manifest.content_scripts) {
+                if (!Array.isArray(cs.matches)) cs.matches = [];
+                // Replace over-broad patterns with web-only equivalents
+                const before = cs.matches.length;
+                cs.matches = cs.matches.filter(m => m !== '<all_urls>' && m !== '*://*/*');
+                if (cs.matches.length !== before) changed = true;
+                // Ensure at least the two standard web schemes are covered
+                for (const pat of ['https://*/*', 'http://*/*']) {
+                    if (!cs.matches.includes(pat)) { cs.matches.push(pat); changed = true; }
+                }
+            }
+        }
+
+        // Electron 28.3+ properly supports MV3 service_worker — revert the old shim if present.
+        // The shim (_defis_bg.html) was written by earlier versions; restore service_worker from it.
+        if (mv === 3 && manifest.background?.page === '_defis_bg.html') {
+            const bgHtmlPath = path.join(extDir, '_defis_bg.html');
+            try {
+                const bgHtml = fs.readFileSync(bgHtmlPath, 'utf8');
+                // Extract original SW filename from <script src="..."> or <script type="module" src="...">
+                const m = bgHtml.match(/<script(?:\s+type="module")?\s+src="([^"]+)"/);
+                if (m) {
+                    manifest.background.service_worker = m[1];
+                    if (bgHtml.includes('type="module"')) manifest.background.type = 'module';
+                    delete manifest.background.page;
+                    changed = true;
+                    console.log(`[ext] reverted SW shim: ${path.basename(extDir)}`);
+                }
+            } catch {}
+            // Delete the shim file — Electron warns about filenames starting with "_"
+            try { fs.unlinkSync(path.join(extDir, '_defis_bg.html')); } catch {}
+        }
+
+        // For non-module MV3 service workers: wrap with a stub script that patches
+        // chrome.storage.sync → local and stubs chrome.action.onClicked BEFORE
+        // importing the real SW. These APIs are unavailable in SW context in Electron 28.
+        // ext-preload.js only runs on chrome-extension:// pages, not in service workers.
+        const WRAPPER_NAME = 'defis-sw-init.js';
+        const WRAPPER_META = 'defis-sw-meta.json';
+        let swFile = manifest.background?.service_worker;
+        const isModule = manifest.background?.type === 'module';
+
+        // If manifest already points to wrapper, recover origSw from metadata file
+        let origSwFile = swFile;
+        if (mv === 3 && swFile === WRAPPER_NAME && !isModule) {
+            try {
+                const meta = JSON.parse(fs.readFileSync(path.join(extDir, WRAPPER_META), 'utf8'));
+                if (meta.origSw) origSwFile = meta.origSw;
+            } catch { origSwFile = null; }
+        }
+
+        if (mv === 3 && origSwFile && !isModule && origSwFile !== WRAPPER_NAME) {
+            const wrapperPath = path.join(extDir, WRAPPER_NAME);
+            const wrapperMissing = !fs.existsSync(wrapperPath);
+            const wrapperContent =
+`// Auto-generated by DEFIS — stubs missing Chrome APIs in SW context (Electron 28)
+(function() {
+    if (typeof chrome === 'undefined') return;
+    // Minimal event stub factory
+    function _ev() { return { addListener: () => {}, removeListener: () => {}, hasListener: () => false, dispatch: () => {} }; }
+
+    // storage.sync → local fallback (chrome.storage.sync not implemented in Electron 28 SWs)
+    try {
+        if (chrome.storage && chrome.storage.local) {
+            const _loc = chrome.storage.local;
+            try { Object.defineProperty(chrome.storage, 'sync', { get: () => _loc, configurable: true }); }
+            catch { chrome.storage.sync = _loc; }
+        }
+    } catch {}
+
+    // storage.onChanged relay: local → sync (so @plasmohq/storage area="sync" listeners fire)
+    try {
+        if (chrome.storage?.onChanged) {
+            const _origOC = chrome.storage.onChanged;
+            try {
+                const _px = new Proxy(_origOC, {
+                    get(t, p) {
+                        if (p !== 'addListener') return Reflect.get(t, p);
+                        return (fn) => t.addListener((changes, area) => {
+                            fn(changes, area);
+                            if (area === 'local') fn(changes, 'sync');
+                        });
+                    },
+                });
+                Object.defineProperty(chrome.storage, 'onChanged', { get: () => _px, configurable: true });
+            } catch {
+                const _origAdd = _origOC.addListener.bind(_origOC);
+                _origOC.addListener = (fn) => _origAdd((c, a) => { fn(c, a); if (a === 'local') fn(c, 'sync'); });
+            }
+        }
+    } catch {}
+
+    // action / browserAction API stubs
+    try {
+        if (!chrome.action) chrome.action = {};
+        const _a = chrome.action;
+        if (!_a.onClicked)        _a.onClicked        = _ev();
+        if (!_a.setBadgeText)     _a.setBadgeText     = () => Promise.resolve();
+        if (!_a.setBadgeBackgroundColor) _a.setBadgeBackgroundColor = () => Promise.resolve();
+        if (!_a.setIcon)          _a.setIcon          = () => Promise.resolve();
+        if (!_a.setTitle)         _a.setTitle         = () => Promise.resolve();
+        if (!_a.setPopup)         _a.setPopup         = () => Promise.resolve();
+        if (!chrome.browserAction) chrome.browserAction = _a;
+    } catch {}
+
+    // tabs API stubs (BrowserViews are not Chrome tabs)
+    try {
+        if (!chrome.tabs) chrome.tabs = {};
+        const _t = chrome.tabs;
+        if (!_t.onUpdated)        _t.onUpdated        = _ev();
+        if (!_t.onCreated)        _t.onCreated        = _ev();
+        if (!_t.onRemoved)        _t.onRemoved        = _ev();
+        if (!_t.onActivated)      _t.onActivated      = _ev();
+        if (!_t.onReplaced)       _t.onReplaced       = _ev();
+        // method stubs — SW has no UI, so create/query/etc. are no-ops
+        if (!_t.create)      _t.create      = (p, cb) => { if (cb) cb({ id:-1 }); return Promise.resolve({ id:-1 }); };
+        if (!_t.query)       _t.query       = (q, cb) => { if (cb) cb([]); return Promise.resolve([]); };
+        if (!_t.get)         _t.get         = (id, cb) => { if (cb) cb({}); return Promise.resolve({}); };
+        if (!_t.update)      _t.update      = (id, p, cb) => { if (cb) cb({}); return Promise.resolve({}); };
+        if (!_t.remove)      _t.remove      = (id, cb) => { if (cb) cb(); return Promise.resolve(); };
+        if (!_t.sendMessage) _t.sendMessage = () => Promise.resolve();
+    } catch {}
+
+    // windows API stubs
+    try {
+        if (!chrome.windows) chrome.windows = {};
+        const _w = chrome.windows;
+        if (!_w.create)         _w.create         = (p, cb) => { if (cb) cb({ id:-1 }); return Promise.resolve({ id:-1 }); };
+        if (!_w.getCurrent)     _w.getCurrent     = (p, cb) => { if (typeof p==='function') cb=p; if (cb) cb({ id:-1 }); return Promise.resolve({ id:-1 }); };
+        if (!_w.getLastFocused) _w.getLastFocused = (p, cb) => { if (typeof p==='function') cb=p; if (cb) cb({ id:-1 }); return Promise.resolve({ id:-1 }); };
+        if (!_w.remove)         _w.remove         = (id, cb) => { if (cb) cb(); return Promise.resolve(); };
+        if (!_w.onCreated)      _w.onCreated      = _ev();
+        if (!_w.onRemoved)      _w.onRemoved      = _ev();
+        if (!_w.onFocusChanged) _w.onFocusChanged = _ev();
+    } catch {}
+
+    // notifications API stubs
+    try {
+        if (!chrome.notifications) chrome.notifications = {};
+        const _nf = chrome.notifications;
+        _nf.create    = _nf.create    || ((id, opts, cb) => { if (typeof id==='object') { cb=opts; } if (cb) cb(''); return Promise.resolve(''); });
+        _nf.clear     = _nf.clear     || ((id, cb) => { if (cb) cb(true); return Promise.resolve(true); });
+        _nf.update    = _nf.update    || ((id, opts, cb) => { if (cb) cb(true); return Promise.resolve(true); });
+        _nf.getAll    = _nf.getAll    || ((cb) => { if (cb) cb({}); return Promise.resolve({}); });
+        _nf.onClicked = _nf.onClicked || _ev();
+        _nf.onClosed  = _nf.onClosed  || _ev();
+    } catch {}
+
+    // alarms API stubs
+    try {
+        if (!chrome.alarms) chrome.alarms = {};
+        const _alm = chrome.alarms;
+        _alm.create   = _alm.create   || (() => {});
+        _alm.clear    = _alm.clear    || ((name, cb) => { if (cb) cb(true); return Promise.resolve(true); });
+        _alm.clearAll = _alm.clearAll || ((cb) => { if (cb) cb(true); return Promise.resolve(true); });
+        _alm.get      = _alm.get      || ((name, cb) => { if (typeof name==='function') cb=name; if (cb) cb(undefined); return Promise.resolve(undefined); });
+        _alm.getAll   = _alm.getAll   || ((cb) => { if (cb) cb([]); return Promise.resolve([]); });
+        _alm.onAlarm  = _alm.onAlarm  || _ev();
+    } catch {}
+
+    // webNavigation stubs
+    try {
+        if (!chrome.webNavigation) chrome.webNavigation = {};
+        const _n = chrome.webNavigation;
+        ['onBeforeNavigate','onCommitted','onDOMContentLoaded','onCompleted','onErrorOccurred',
+         'onCreatedNavigationTarget','onReferenceFragmentUpdated','onHistoryStateUpdated'].forEach(ev => {
+            if (!_n[ev]) _n[ev] = _ev();
+        });
+    } catch {}
+
+    // runtime stubs
+    try {
+        if (!chrome.runtime) chrome.runtime = {};
+        const _r = chrome.runtime;
+        if (!_r.onConnect)        _r.onConnect        = _ev();
+        if (!_r.onConnectExternal) _r.onConnectExternal = _ev();
+    } catch {}
+
+    // permissions stubs — always grant (SW has no UI to prompt)
+    try {
+        if (!chrome.permissions) chrome.permissions = {};
+        chrome.permissions.request  = chrome.permissions.request  || ((p, cb) => { if (cb) cb(true);  return Promise.resolve(true); });
+        chrome.permissions.contains = chrome.permissions.contains || ((p, cb) => { if (cb) cb(false); return Promise.resolve(false); });
+        chrome.permissions.remove   = chrome.permissions.remove   || ((p, cb) => { if (cb) cb(true);  return Promise.resolve(true); });
+    } catch {}
+
+    // identity — launchWebAuthFlow: try chrome.runtime.sendMessage (primary) then BroadcastChannel (fallback)
+    // SW has no ipcRenderer; the open popup proxies the OAuth window on its behalf.
+    try {
+        if (!chrome.identity) chrome.identity = {};
+        chrome.identity.getRedirectURL = chrome.identity.getRedirectURL ||
+            ((path) => \`https://\${chrome.runtime?.id || ''}.chromiumapp.org/\${path || ''}\`);
+        if (!chrome.identity.launchWebAuthFlow) {
+            chrome.identity.launchWebAuthFlow = (details, callback) => {
+                const _url = details?.url, _interactive = !!details?.interactive;
+                const p = new Promise((resolve, reject) => {
+                    function _done(resultUrl, err) {
+                        if (err) {
+                            try { chrome.runtime.lastError = { message: err }; } catch {}
+                            if (callback) callback(undefined);
+                            reject(new Error(err));
+                        } else {
+                            try { delete chrome.runtime.lastError; } catch {}
+                            if (callback) callback(resultUrl);
+                            resolve(resultUrl);
+                        }
+                    }
+                    function _tryBroadcastChannel() {
+                        try {
+                            const channel = new BroadcastChannel('defis-identity-auth');
+                            const reqId = Math.random().toString(36).slice(2);
+                            const timer = setTimeout(() => {
+                                channel.close();
+                                _done(undefined, 'Auth relay timeout — no popup open');
+                            }, 300000);
+                            channel.onmessage = (ev) => {
+                                if (ev.data?.reqId !== reqId) return;
+                                clearTimeout(timer); channel.close();
+                                _done(ev.data.error ? undefined : ev.data.url, ev.data.error);
+                            };
+                            channel.postMessage({ reqId, url: _url, interactive: _interactive });
+                        } catch (e) { _done(undefined, e.message); }
+                    }
+                    // Primary: chrome.runtime.sendMessage (works when popup is open and has onMessage listener)
+                    try {
+                        chrome.runtime.sendMessage(
+                            { _defisType: 'launchWebAuthFlow', url: _url, interactive: _interactive },
+                            (response) => {
+                                if (chrome.runtime.lastError || !response) {
+                                    // No listener or error — fall back to BroadcastChannel
+                                    _tryBroadcastChannel();
+                                    return;
+                                }
+                                _done(response.error ? undefined : response.url, response.error);
+                            }
+                        );
+                    } catch { _tryBroadcastChannel(); }
+                });
+                return p;
+            };
+        }
+    } catch {}
+})();
+importScripts(${JSON.stringify(origSwFile)});
+`;
+            // Write/update wrapper when: missing, not yet applied, OR template changed
+            const existingWrapper = !wrapperMissing ? (() => { try { return fs.readFileSync(wrapperPath, 'utf8'); } catch { return null; } })() : null;
+            if (wrapperMissing || swFile !== WRAPPER_NAME || existingWrapper !== wrapperContent) {
+                try {
+                    fs.writeFileSync(wrapperPath, wrapperContent, 'utf8');
+                    fs.writeFileSync(path.join(extDir, WRAPPER_META), JSON.stringify({ origSw: origSwFile }), 'utf8');
+                    manifest.background.service_worker = WRAPPER_NAME;
+                    changed = true;
+                    console.log(`[ext] SW wrapper ${wrapperMissing ? 'recreated' : (swFile !== WRAPPER_NAME ? 'created' : 'updated')}: ${path.basename(extDir)}`);
+                } catch (e) {
+                    console.error('[ext] SW wrapper write failed:', e.message);
+                }
+            }
+        }
+
+        // ── Inject isolated-world API polyfill as first content script ──────────
+        // ext-preload.js runs in main world (world 0). Extension content scripts
+        // run in their OWN isolated world with a SEPARATE chrome object — so
+        // chrome.storage.sync is still broken there. Adding our polyfill as a
+        // document_start content script (same world, runs first) fixes it.
+        {
+            const POLYFILL_CS_NAME = 'defis-content-polyfill.js';
+            const polyfillSrc      = path.join(__dirname, 'content-api-polyfill.js');
+            const polyfillDest     = path.join(extDir, POLYFILL_CS_NAME);
+            try {
+                const srcContent  = fs.readFileSync(polyfillSrc, 'utf8');
+                const destContent = fs.existsSync(polyfillDest) ? fs.readFileSync(polyfillDest, 'utf8') : null;
+                if (srcContent !== destContent) fs.writeFileSync(polyfillDest, srcContent, 'utf8');
+            } catch {}
+            if (!manifest.content_scripts) manifest.content_scripts = [];
+            const hasPolyfill = manifest.content_scripts.some(
+                cs => Array.isArray(cs.js) && cs.js.includes(POLYFILL_CS_NAME) && cs.run_at === 'document_start'
+            );
+            if (!hasPolyfill) {
+                manifest.content_scripts.unshift({
+                    matches: ['https://*/*', 'http://*/*'],
+                    js: [POLYFILL_CS_NAME],
+                    run_at: 'document_start',
+                });
+                if (changed) {
+                    // Other changes already pending — include polyfill in the same reload.
+                    console.log(`[ext] polyfill added (with reload): ${path.basename(extDir)}`);
+                } else {
+                    // Polyfill is the ONLY change — write manifest now but don't reload.
+                    // Re-loading causes content scripts to be injected into already-open
+                    // tabs a second time (SyntaxErrors for minified let/const declarations).
+                    // The polyfill takes effect on the NEXT browser start.
+                    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+                    console.log(`[ext] polyfill queued (next start): ${path.basename(extDir)}`);
+                    return false;
+                }
+            }
+        }
+
+        if (changed) {
+            fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+            console.log(`[ext] patched manifest: ${path.basename(extDir)}`);
+        }
+        return changed;
+    } catch (e) {
+        console.error('patchExtensionManifest:', e.message);
+        return false;
+    }
+}
+
+// Configure a profile session to bypass CORS for extensions and grant all permissions.
+// Idempotent — tracks which sessions are already configured.
+const _configuredSessions = new Set();
+function configureSessionForExtensions(sess) {
+    if (_configuredSessions.has(sess.partition)) return;
+    _configuredSessions.add(sess.partition);
+
+    // Register preloads for extension API patches + translator
+    const extPreloadPath = path.join(__dirname, 'ext-preload.js');
+    const trPreloadPath  = path.join(__dirname, 'translator-preload.js');
+    try {
+        const existing = sess.getPreloads?.() || [];
+        const toAdd = [extPreloadPath, trPreloadPath].filter(p => !existing.includes(p));
+        if (toAdd.length) sess.setPreloads([...existing, ...toAdd]);
+    } catch {}
+
+    // Grant every browser permission request (notifications, camera, mic, etc.)
+    sess.setPermissionRequestHandler((_wc, _perm, callback) => callback(true));
+    try { sess.setPermissionCheckHandler(() => true); } catch {}
+
+    // Inject CORS headers ONLY when the request comes from an extension page.
+    // Checking details.initiator prevents us from touching normal website responses
+    // (which would break site rendering if we stripped their original headers).
+    sess.webRequest.onHeadersReceived({ urls: ['*://*/*'] }, (details, callback) => {
+        const isExtRequest = typeof details.initiator === 'string' &&
+                             details.initiator.startsWith('chrome-extension://');
+        if (!isExtRequest) {
+            return callback({});   // pass through completely unchanged
+        }
+
+        const rh = Object.assign({}, details.responseHeaders || {});
+        rh['Access-Control-Allow-Origin']      = ['*'];
+        rh['Access-Control-Allow-Headers']     = ['*'];
+        rh['Access-Control-Allow-Methods']     = ['GET, POST, PUT, PATCH, DELETE, OPTIONS'];
+        rh['Access-Control-Allow-Credentials'] = ['true'];
+
+        if (details.method === 'OPTIONS') {
+            callback({ responseHeaders: rh, statusLine: 'HTTP/1.1 200 OK' });
+        } else {
+            callback({ responseHeaders: rh });
+        }
+    });
+}
+
+// Find the background-page WebContents for a loaded extension (MV2 only; MV3 uses SW)
+function findExtensionBackground(extensionId) {
+    const prefix = `chrome-extension://${extensionId}/`;
+    return webContents.getAllWebContents().find(wc => {
+        try { return !wc.isDestroyed() && wc.getURL().startsWith(prefix); }
+        catch { return false; }
+    }) || null;
+}
+
+// Build a Chrome-API-compatible tab object from a BrowserView + window
+function makeExtTabInfo(view, win) {
+    return {
+        id:        view.webContents.id,
+        windowId:  win.id,
+        index:     0,
+        active:    true,
+        pinned:    false,
+        incognito: false,
+        url:       view.webContents.getURL(),
+        title:     view.webContents.getTitle(),
+        status:    'complete',
+    };
+}
+
+// Dispatch a chrome.tabs.* event to all extension background pages in the session
+function dispatchTabEvent(sess, eventName, ...args) {
+    const jsonArgs = args.map(a => JSON.stringify(a)).join(', ');
+    sess.getAllExtensions().forEach(ext => {
+        const bgWc = findExtensionBackground(ext.id);
+        if (!bgWc || bgWc.isDestroyed()) return;
+        bgWc.executeJavaScript(`
+            try { var ev = chrome?.tabs?.${eventName}; if (ev?.dispatch) ev.dispatch(${jsonArgs}); } catch(e) {}
+        `).catch(() => {});
+    });
+}
+
+// Reload all real (non-about:) tabs in a window after extension load/restart
+function reloadAllTabs(win) {
+    getTabs(win).forEach(tab => {
+        if (tab?.view && !tab.view.webContents.isDestroyed()) {
+            const url = tab.view.webContents.getURL();
+            if (url && !url.startsWith('about:')) tab.view.webContents.reload();
+        }
+    });
+}
+
+// Download a Chrome extension by ID, extract to EXTENSIONS_DIR/{id}/
+// Returns { ok, path, name } or { ok:false, error }
+async function downloadExtension(extensionId) {
+    const extDir = path.join(EXTENSIONS_DIR, extensionId);
+
+    // Already installed — patch & return cached path
+    if (fs.existsSync(path.join(extDir, 'manifest.json'))) {
+        patchExtensionManifest(extDir);
+        try {
+            const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
+            const name = resolveI18nString(manifest.name, extDir, manifest.default_locale) || extensionId;
+            return { ok: true, path: extDir, name, cached: true };
+        } catch {
+            return { ok: true, path: extDir, name: extensionId, cached: true };
+        }
+    }
+
+    // Download from Chrome Web Store
+    const crxUrl = `https://clients2.google.com/service/update2/crx?response=redirect&prodversion=120.0.6099.71&acceptformat=crx3&x=id%3D${extensionId}%26installsource%3Dondemand%26uc`;
+    try {
+        const res = await net.fetch(crxUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36' },
+        });
+        if (!res.ok) return { ok: false, error: `CWS HTTP ${res.status}` };
+
+        const buf     = Buffer.from(await res.arrayBuffer());
+        const zipData = crx3ToZip(buf);
+
+        fs.mkdirSync(extDir, { recursive: true });
+        new AdmZip(zipData).extractAllTo(extDir, true);
+
+        // Patch permissions so Electron's host-permission check won't block content scripts
+        patchExtensionManifest(extDir);
+
+        const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
+        const name = resolveI18nString(manifest.name, extDir, manifest.default_locale) || extensionId;
+        return { ok: true, path: extDir, name };
+    } catch (e) {
+        // Cleanup partial dir on error
+        try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
+        return { ok: false, error: e.message };
+    }
+}
+
+// Load all enabled extensions for a profile into its Electron session
+async function loadExtensionsForProfile(profile) {
+    const extensions = profile.plugins?.extensions || [];
+    const sess        = session.fromPartition(`persist:${profile.id}`);
+
+    // Always configure CORS bypass + permission grants (idempotent)
+    configureSessionForExtensions(sess);
+
+    // Build set of expected CWS extension IDs (enabled extensions only).
+    const expectedIds = new Set(
+        extensions.filter(e => e.enabled && e.id).map(e => e.id)
+    );
+
+    // Build set of expected local paths (only enabled extensions with a local path)
+    const expectedPaths = new Set(
+        extensions.filter(e => e.enabled && e.localPath).map(e => e.localPath)
+    );
+
+    // ── Ghost service-worker cleanup ──────────────────────────────────────────
+    // MV3 extensions register their SW in the Chromium session database. When an
+    // extension is removed from a profile, sess.removeExtension() unloads it from
+    // the extension system BUT does NOT clear the SW registration. On the next
+    // launch, Chromium auto-starts the stale SW from the cached script — causing
+    // spurious network requests and console errors (e.g. 400 / TRPC failures).
+    // Fix: clear SW storage for every extension that has a SW registration in the
+    // session's Preferences file but is no longer in the profile's extension list.
+    try {
+        const partitionPrefsPath = path.join(
+            app.getPath('userData'), 'Partitions', profile.id, 'Preferences'
+        );
+        if (fs.existsSync(partitionPrefsPath)) {
+            const prefs   = JSON.parse(fs.readFileSync(partitionPrefsPath, 'utf8'));
+            const prefExts = prefs?.extensions?.settings || {};
+            for (const extId of Object.keys(prefExts)) {
+                if (!expectedIds.has(extId)) {
+                    // Always clear SW storage for non-profile extensions.
+                    // preCleanGhostSWsFromDisk() already removed serviceworkerevents
+                    // from Preferences, so hasSw would be false — but the SW may still
+                    // be running from Chromium's internal cache. clearStorageData stops it.
+                    await sess.clearStorageData({
+                        storages: ['serviceworkers'],
+                        origin:   `chrome-extension://${extId}`,
+                    }).catch(() => {});
+                    console.log(`[ext] cleared ghost SW: ${extId}`);
+                }
+            }
+        }
+    } catch (e) {
+        console.error('[ext] ghost SW cleanup:', e.message);
+    }
+
+    // Remove any extensions that are loaded but NOT in the profile's list.
+    // Also clear their SW storage so they don't auto-restore on the next launch.
+    for (const loaded of sess.getAllExtensions()) {
+        if (!expectedPaths.has(loaded.path)) {
+            try { sess.removeExtension(loaded.id); } catch {}
+            sess.clearStorageData({
+                storages: ['serviceworkers'],
+                origin:   `chrome-extension://${loaded.id}`,
+            }).catch(() => {});
+            console.log(`[ext] evicted unlisted extension: ${loaded.id} (${loaded.path})`);
+        }
+    }
+
+    if (!extensions.length) return;
+
+    // Build map: path → loaded Extension object (after eviction)
+    const loadedByPath = new Map(sess.getAllExtensions().map(e => [e.path, e]));
+
+    for (const ext of extensions) {
+        if (!ext.enabled || !ext.localPath) continue;
+        if (!fs.existsSync(path.join(ext.localPath, 'manifest.json'))) continue;
+
+        // Patch manifest on disk; returns true if anything was changed
+        const manifestChanged = patchExtensionManifest(ext.localPath);
+
+        const already = loadedByPath.get(ext.localPath);
+        if (already && !manifestChanged) {
+            // Extension already loaded and manifest is up-to-date — skip reload.
+            // Re-loading causes content scripts to be injected again on open pages,
+            // which triggers "already declared" SyntaxErrors for minified let/const.
+            continue;
+        }
+
+        // Remove stale version so re-load picks up the freshly patched manifest
+        if (already) {
+            try { sess.removeExtension(already.id); } catch {}
+            loadedByPath.delete(ext.localPath);
+        }
+
+        try {
+            await sess.loadExtension(ext.localPath, { allowFileAccess: true });
+        } catch (e) {
+            console.error(`loadExtension [${ext.id}]:`, e.message);
+        }
+    }
+}
+
+// ── server-config.json ────────────────────────────────────────────
+const SERVER_CONFIG_PATH = path.join(__dirname, 'server-config.json');
+let serverConfig = { serverUrl: 'http://localhost:3717' };
+
+function loadServerConfig() {
+    try {
+        if (fs.existsSync(SERVER_CONFIG_PATH))
+            serverConfig = JSON.parse(fs.readFileSync(SERVER_CONFIG_PATH, 'utf8'));
+    } catch {}
+}
+
+function saveServerConfig() {
+    try { fs.writeFileSync(SERVER_CONFIG_PATH, JSON.stringify(serverConfig, null, 2), 'utf8'); } catch {}
+}
+
+// ── Auth token persistence ────────────────────────────────────────
+const AUTH_TOKEN_PATH = path.join(app.getPath('userData'), 'defis-auth.json');
+
+function loadSavedToken() {
+    try {
+        if (fs.existsSync(AUTH_TOKEN_PATH)) {
+            const d = JSON.parse(fs.readFileSync(AUTH_TOKEN_PATH, 'utf8'));
+            return d.token || null;
+        }
+    } catch {}
+    return null;
+}
+
+function saveToken(token) {
+    try { fs.writeFileSync(AUTH_TOKEN_PATH, JSON.stringify({ token }), 'utf8'); } catch {}
+}
+
+function clearToken() {
+    try { fs.writeFileSync(AUTH_TOKEN_PATH, JSON.stringify({ token: null }), 'utf8'); } catch {}
+}
+
+// ── Build user-agent from profile settings ────────────────────────
+function buildUA(profile) {
+    const os = profile?.os || 'win11';
+    const bv = profile?.browserVersion || 'chrome120';
+    const osStr = {
+        win11:  'Windows NT 10.0; Win64; x64',
+        win10:  'Windows NT 10.0; Win64; x64',
+        macos:  'Macintosh; Intel Mac OS X 10_15_7',
+        linux:  'X11; Linux x86_64',
+    }[os] || 'Windows NT 10.0; Win64; x64';
+    if (bv === 'firefox120') {
+        return `Mozilla/5.0 (${osStr}; rv:120.0) Gecko/20100101 Firefox/120.0`;
+    }
+    const cv = { chrome120: '120.0.0.0', chrome119: '119.0.0.0', chrome118: '118.0.0.0' }[bv] || '120.0.0.0';
+    return `Mozilla/5.0 (${osStr}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${cv} Safari/537.36`;
+}
+
+// ── Global config (cached) ────────────────────────────────────────
+let globalConfig = {};
+
+async function loadGlobalConfig() {
+    try { globalConfig = await api.getConfig(); } catch {}
+}
+
+async function saveGlobalConfig(data) {
+    try {
+        globalConfig = await api.saveConfig(data);
+        return globalConfig;
+    } catch { return globalConfig; }
+}
+
+// ── Window state persistence (local, lightweight) ─────────────────
+let windowStatePath;
+let savedWindowStates = {};
+
+function loadWindowStates() {
+    windowStatePath = path.join(app.getPath('userData'), 'defis-window-states.json');
+    try {
+        if (fs.existsSync(windowStatePath))
+            savedWindowStates = JSON.parse(fs.readFileSync(windowStatePath, 'utf8'));
+    } catch { savedWindowStates = {}; }
+}
+
+function saveWindowState(profileId, win) {
+    try {
+        const maximized = win.isMaximized();
+        const bounds    = maximized ? savedWindowStates[profileId]?.bounds || win.getBounds() : win.getBounds();
+        savedWindowStates[profileId] = { maximized, bounds };
+        fs.writeFileSync(windowStatePath, JSON.stringify(savedWindowStates), 'utf8');
+    } catch (e) { console.error('saveWindowState:', e); }
+}
+
+// ── Profiles (in-memory cache refreshed from API) ─────────────────
+let profiles = [];
+
+function genId() {
+    return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+async function loadProfiles() {
+    try {
+        profiles = await api.getProfiles();
+        if (!Array.isArray(profiles)) profiles = [];
+    } catch (e) {
+        console.error('loadProfiles API error:', e.message);
+        profiles = [];
+    }
+
+    // Ensure at least one default profile exists
+    if (profiles.length === 0) {
+        const def = await api.createProfile({
+            id:    'default',
+            name:  'Default',
+            color: '#9d7cce',
+            proxy: { enabled: false, protocol: 'http', host: '', port: '', user: '', pass: '' },
+        }).catch(() => null);
+        if (def) profiles = [def];
+    }
+}
+
+// ── Per-window state ──────────────────────────────────────────────
+const windowProfiles     = new Map();  // windowId  → profile object
+const profileWindows     = new Map();  // profileId → BrowserWindow
+const windowTabs         = new Map();  // windowId  → Map<tabId, { view }>
+const windowActive       = new Map();  // windowId  → activeTabId
+const searchEngines      = new Map();  // windowId  → engine name
+const windowOverlayCount = new Map();  // windowId  → number of open overlays
+const windowNotepadOpen  = new Map();  // windowId  → bool (notepad panel open)
+const windowAgentOpen    = new Map();  // windowId  → bool (agent panel open)
+const windowFindBarOpen  = new Map();  // windowId  → bool (find bar visible)
+const pendingUrls        = new Map();  // winId     → url (for fresh extra windows)
+let tabCounter = 0;
+
+// ── Sync status ────────────────────────────────────────────────────
+let serverConnected = false;
+let lastSyncTime    = null;
+
+function broadcastSyncStatus() {
+    const status = { connected: serverConnected, lastSync: lastSyncTime };
+    BrowserWindow.getAllWindows().forEach(w => {
+        try { if (!w.isDestroyed() && windowProfiles.has(w.id)) w.webContents.send('sync-status', status); } catch {}
+    });
+}
+
+async function checkServerHealth() {
+    try {
+        const fresh = await api.getConfig();
+        if (fresh) { globalConfig = fresh; serverConnected = true; lastSyncTime = new Date().toISOString(); }
+    } catch { serverConnected = false; }
+    broadcastSyncStatus();
+}
+
+const browserHistory = [];
+
+// ── Ghost SW pre-cleaner ──────────────────────────────────────────
+function preCleanGhostSWsFromDisk() {
+    // Collect ALL valid extension IDs from loaded profiles
+    const validIds = new Set();
+    for (const p of profiles) {
+        for (const e of (p.plugins?.extensions || [])) {
+            if (e.enabled && e.id) validIds.add(e.id);
+        }
+    }
+
+    const partitionsDir = path.join(app.getPath('userData'), 'Partitions');
+    if (!fs.existsSync(partitionsDir)) return;
+
+    for (const partId of fs.readdirSync(partitionsDir)) {
+        const prefsPath = path.join(partitionsDir, partId, 'Preferences');
+        if (!fs.existsSync(prefsPath)) continue;
+        try {
+            const prefs = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+            const extSettings = prefs?.extensions?.settings;
+            if (!extSettings) continue;
+            let changed = false;
+            for (const extId of Object.keys(extSettings)) {
+                const e = extSettings[extId];
+                if (!validIds.has(extId)) {
+                    // Ghost extension: remove full SW registration
+                    if (e.service_worker_registration_info || Array.isArray(e.serviceworkerevents)) {
+                        delete e.service_worker_registration_info;
+                        delete e.serviceworkerevents;
+                        changed = true;
+                        console.log(`[ext] pre-cleaned ghost SW: ${partId}/${extId}`);
+                    }
+                } else {
+                    // Valid extension: remove serviceworkerevents so Chromium doesn't auto-start
+                    // the SW from Preferences before loadExtensionsForProfile re-registers it.
+                    // loadExtensionsForProfile will call sess.loadExtension() which properly
+                    // registers the SW through Electron's extension infrastructure.
+                    if (Array.isArray(e.serviceworkerevents) && e.serviceworkerevents.length > 0) {
+                        delete e.serviceworkerevents;
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) fs.writeFileSync(prefsPath, JSON.stringify(prefs), 'utf8');
+        } catch (e) { console.error('[ext] preClean:', e.message); }
+    }
+}
+
+function getWin(e)         { return BrowserWindow.fromWebContents(e.sender); }
+function getProfile(win)   { return windowProfiles.get(win.id); }
+function getTabs(win)      { return windowTabs.get(win.id) || new Map(); }
+function getActiveId(win)  { return windowActive.get(win.id); }
+
+function buildUrl(win, raw) {
+    if (/^(https?|file|about):\/\//i.test(raw)) return raw;
+    if (/^[\w.-]+\.\w{2,}(\/|$)/.test(raw) && !raw.includes(' ')) return 'https://' + raw;
+    return ENGINES[searchEngines.get(win.id) || 'google'](raw);
+}
+
+// ── Proxy ─────────────────────────────────────────────────────────
+async function applyProxy(profile) {
+    try {
+        const sess = session.fromPartition(`persist:${profile.id}`);
+        sess.setUserAgent(buildUA(profile));
+        const p = profile.proxy;
+        if (p?.enabled && p.host && p.port) {
+            const prefix = (p.protocol || 'http').toLowerCase() === 'socks5' ? 'socks5' : 'http';
+            await sess.setProxy({ proxyRules: `${prefix}://${p.host}:${p.port}`, proxyBypassRules: '<local>' });
+        } else {
+            await sess.setProxy({ mode: 'direct' });
+        }
+    } catch (e) { console.error('applyProxy:', e); }
+}
+
+// ── Proxy check ───────────────────────────────────────────────────
+async function checkProxyForProfile(profile) {
+    if (!profile?.proxy?.enabled) return { ok: true, direct: true };
+
+    try {
+        const sess       = session.fromPartition(`persist:${profile.id}`);
+        const controller = new AbortController();
+        const timer      = setTimeout(() => controller.abort(), 8000);
+
+        let res;
+        try {
+            res = await net.fetch('https://api.ipify.org?format=json', {
+                session: sess,
+                signal:  controller.signal,
+            });
+        } finally {
+            clearTimeout(timer);
+        }
+
+        if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+        const data = await res.json();
+        return { ok: true, ip: data.ip || 'Unknown' };
+    } catch (err) {
+        const msg = err.name === 'AbortError'
+            ? 'Timeout (8s)'
+            : (err.message || String(err));
+        return { ok: false, error: msg };
+    }
+}
+
+// Proxy authentication
+app.on('login', (event, webContents, _details, authInfo, callback) => {
+    if (!authInfo.isProxy) return;
+    for (const [winId, tabs] of windowTabs) {
+        for (const [, tab] of tabs) {
+            if (tab.view && tab.view.webContents === webContents) {
+                const profile = windowProfiles.get(winId);
+                if (profile?.proxy?.enabled && profile.proxy.user) {
+                    event.preventDefault();
+                    callback(profile.proxy.user, profile.proxy.pass || '');
+                }
+                return;
+            }
+        }
+    }
+});
+
+// ── Cookie sync helpers ───────────────────────────────────────────
+async function loadCookiesForProfile(profile) {
+    try {
+        const cookies = await api.getCookies(profile.id);
+        if (!Array.isArray(cookies) || cookies.length === 0) return;
+        const sess = session.fromPartition(`persist:${profile.id}`);
+        for (const c of cookies) {
+            try { await sess.cookies.set(c); } catch {}
+        }
+    } catch (e) { console.error('loadCookiesForProfile:', e.message); }
+}
+
+async function saveCookiesForProfile(profile) {
+    try {
+        const sess    = session.fromPartition(`persist:${profile.id}`);
+        const cookies = await sess.cookies.get({});
+        await api.saveCookies(profile.id, cookies);
+    } catch (e) { console.error('saveCookiesForProfile:', e.message); }
+}
+
+// ── Downloads ─────────────────────────────────────────────────────
+function setupDownloads(profile, win) {
+    const sess = session.fromPartition(`persist:${profile.id}`);
+    if (sess._defis_dl) return;
+    sess._defis_dl = true;
+
+    sess.on('will-download', (_e, item) => {
+        item.setSavePath(path.join(app.getPath('downloads'), item.getFilename()));
+        win.webContents.send('download-started', { filename: item.getFilename(), url: item.getURL() });
+        item.on('updated', (_e, state) => {
+            if (state === 'progressing' && !item.isPaused()) {
+                const total = item.getTotalBytes();
+                win.webContents.send('download-progress', {
+                    filename: item.getFilename(),
+                    progress: total > 0 ? Math.round((item.getReceivedBytes() / total) * 100) : -1,
+                });
+            }
+        });
+        item.once('done', (_e, state) => {
+            win.webContents.send('download-done', { filename: item.getFilename(), state });
+        });
+    });
+}
+
+// ── Overlay: hide / restore the active BrowserView ────────────────
+function getActiveBrowserView(win) {
+    const tabId = getActiveId(win);
+    const tab   = getTabs(win).get(tabId);
+    return tab?.view || null;
+}
+
+// Returns the correct bounds for the active BrowserView, accounting for panel + find bar.
+function getViewBounds(win) {
+    const [w, h] = win.getContentSize();
+    const panelW = (windowNotepadOpen.get(win.id) || windowAgentOpen.get(win.id)) ? NOTEPAD_WIDTH : 0;
+    const findH  = windowFindBarOpen.get(win.id) ? FIND_BAR_HEIGHT : 0;
+    return { x: 0, y: CHROME_HEIGHT, width: w - panelW, height: h - CHROME_HEIGHT - findH };
+}
+
+function overlayShow(win) {
+    const view = getActiveBrowserView(win);
+    if (view) view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+}
+
+function overlayHide(win) {
+    const view = getActiveBrowserView(win);
+    if (!view) return;
+    view.setBounds(getViewBounds(win));
+}
+
+// ── BrowserView management ────────────────────────────────────────
+function setActiveView(win, tabId) {
+    const overlayOpen = (windowOverlayCount.get(win.id) || 0) > 0;
+
+    getTabs(win).forEach((tab, id) => {
+        if (!tab.view) return;
+        if (id === tabId) {
+            tab.view.setBounds(overlayOpen
+                ? { x: 0, y: 0, width: 0, height: 0 }
+                : getViewBounds(win)
+            );
+        } else {
+            tab.view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+        }
+    });
+
+    const activeTab = getTabs(win).get(tabId);
+    if (activeTab?.view) win.setTopBrowserView(activeTab.view);
+}
+
+function setupViewEvents(win, tabId, view) {
+    const profile = getProfile(win);
+
+    view.webContents.on('page-title-updated', (_e, title) => {
+        win.webContents.send('tab-update', { tabId, title });
+    });
+
+    // Block extension-initiated Twitter intent navigations (e.g. Ethos/Wallchain
+    // redirecting to https://x.com/intent/user?screen_name=wallchain).
+    view.webContents.on('will-navigate', (event, url) => {
+        try {
+            const u = new URL(url);
+            if ((u.hostname === 'x.com' || u.hostname === 'twitter.com') &&
+                u.pathname === '/intent/user') {
+                event.preventDefault();
+            }
+        } catch { /* ignore malformed URLs */ }
+    });
+
+    // Helper: detect Chrome Web Store detail page and notify renderer
+    function _checkCwsUrl(url) {
+        if (!url) { win.webContents.send('cws-ext-detected', null); return; }
+        const m = url.match(/chromewebstore\.google\.com\/detail\/[^/?#]*\/([a-z]{32})(?:[/?#]|$)/i);
+        if (m) {
+            const extId    = m[1].toLowerCase();
+            const rawTitle = view.webContents.getTitle() || '';
+            // CWS page title: "Extension Name - Chrome Web Store"
+            const name = rawTitle.replace(/\s*[-–]\s*Chrome Web Store\s*$/i, '').trim() || extId;
+            win.webContents.send('cws-ext-detected', { extId, name });
+        } else {
+            win.webContents.send('cws-ext-detected', null);
+        }
+    }
+
+    view.webContents.on('did-navigate', (_e, url) => {
+        if (url && !url.startsWith('about:')) {
+            const title = view.webContents.getTitle();
+            browserHistory.unshift({ url, title, timestamp: Date.now() });
+            if (browserHistory.length > 500) browserHistory.pop();
+            // Post to API (fire & forget)
+            if (profile) api.addHistory(profile.id, url, title).catch(() => {});
+        }
+        win.webContents.send('tab-update', {
+            tabId, url,
+            canGoBack:    view.webContents.canGoBack(),
+            canGoForward: view.webContents.canGoForward(),
+        });
+        // CWS detection on full navigation (title may not be ready yet; use did-stop-loading too)
+        _checkCwsUrl(url);
+    });
+
+    view.webContents.on('did-navigate-in-page', (_e, url) => {
+        win.webContents.send('tab-update', { tabId, url });
+        if (url && !url.startsWith('about:')) {
+            const _sess = session.fromPartition(`persist:${profile.id}`);
+            dispatchTabEvent(_sess, 'onUpdated', view.webContents.id,
+                { status: 'complete', url }, { ...makeExtTabInfo(view, win), url });
+        }
+        _checkCwsUrl(url);
+    });
+
+    view.webContents.on('page-favicon-updated', (_e, favicons) => {
+        if (favicons.length > 0) win.webContents.send('tab-update', { tabId, favicon: favicons[0] });
+    });
+
+    view.webContents.on('did-start-loading', () => {
+        win.webContents.send('tab-update', { tabId, loading: true });
+        const _sess = session.fromPartition(`persist:${profile.id}`);
+        dispatchTabEvent(_sess, 'onUpdated', view.webContents.id,
+            { status: 'loading' }, { ...makeExtTabInfo(view, win), status: 'loading' });
+    });
+
+    view.webContents.on('did-stop-loading', () => {
+        win.webContents.send('tab-update', { tabId, loading: false });
+        const url   = view.webContents.getURL();
+        const title = view.webContents.getTitle();
+        if (browserHistory.length > 0 && browserHistory[0].url === url) browserHistory[0].title = title;
+        // Re-check CWS after full load so we have the correct page title
+        _checkCwsUrl(url);
+        if (url && !url.startsWith('about:')) {
+            const _sess = session.fromPartition(`persist:${profile.id}`);
+            dispatchTabEvent(_sess, 'onUpdated', view.webContents.id,
+                { status: 'complete', url }, { ...makeExtTabInfo(view, win), url });
+        }
+    });
+
+    // Open links with target="_blank" as new tabs
+    view.webContents.setWindowOpenHandler(({ url }) => {
+        createNewTab(win, url);
+        return { action: 'deny' };
+    });
+
+    // ── Right-click context menu ───────────────────────────────────
+    view.webContents.on('context-menu', (_e, p) => {
+        const items = [];
+
+        // ── Navigation ──────────────────────────────────────────
+        items.push(
+            { label: 'Назад',    enabled: view.webContents.canGoBack(),    click: () => view.webContents.goBack()    },
+            { label: 'Вперед',   enabled: view.webContents.canGoForward(), click: () => view.webContents.goForward() },
+            { label: 'Оновити',  click: () => view.webContents.reload()  },
+            { type: 'separator' },
+        );
+
+        // ── Link ────────────────────────────────────────────────
+        if (p.linkURL) {
+            items.push(
+                { label: 'Відкрити посилання в новій вкладці', click: () => createNewTab(win, p.linkURL) },
+                { label: 'Копіювати адресу посилання',         click: () => clipboard.writeText(p.linkURL) },
+                { type: 'separator' },
+            );
+        }
+
+        // ── Image ───────────────────────────────────────────────
+        if (p.mediaType === 'image' && p.srcURL) {
+            items.push(
+                { label: 'Відкрити зображення в новій вкладці', click: () => createNewTab(win, p.srcURL) },
+                { label: 'Зберегти зображення як...',            click: () => view.webContents.downloadURL(p.srcURL) },
+                { label: 'Копіювати адресу зображення',          click: () => clipboard.writeText(p.srcURL) },
+                { type: 'separator' },
+            );
+        }
+
+        // ── Video / Audio ───────────────────────────────────────
+        if ((p.mediaType === 'video' || p.mediaType === 'audio') && p.srcURL) {
+            items.push(
+                { label: 'Копіювати адресу медіа', click: () => clipboard.writeText(p.srcURL) },
+                { label: 'Зберегти медіа як...',   click: () => view.webContents.downloadURL(p.srcURL) },
+                { type: 'separator' },
+            );
+        }
+
+        // ── Text selection ──────────────────────────────────────
+        if (p.selectionText) {
+            const trCfg = globalConfig.translator || {};
+            const tl    = trCfg.targetLang || 'uk';
+            const TNAMES = { uk:'українську',en:'англійську',de:'німецьку',fr:'французьку',
+                             es:'іспанську', pl:'польську',  ru:'російську',zh:'китайську',
+                             ja:'японську',  ko:'корейську', ar:'арабську', tr:'турецьку' };
+            items.push(
+                { label: 'Копіювати',                                        click: () => view.webContents.copy()            },
+                { label: `Перекласти на ${TNAMES[tl] || tl}`,               click: async () => {
+                    const r = await ipcMain.emit ? null : null; // placeholder resolved below
+                    try {
+                        const res = await net.fetch(
+                            `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tl}&dt=t&q=${encodeURIComponent(p.selectionText)}`,
+                            { headers: { 'User-Agent': 'Mozilla/5.0' } }
+                        );
+                        const data = await res.json();
+                        const out  = data[0]?.map(x => x[0]).filter(Boolean).join('') || '';
+                        if (out) view.webContents.executeJavaScript(
+                            `(function(){const d=document.createElement('div');` +
+                            `d.style='position:fixed;bottom:24px;right:24px;z-index:2147483647;` +
+                            `background:#1e1e2e;border:1px solid #45475a;border-radius:10px;` +
+                            `padding:12px 16px;color:#cdd6f4;font-size:14px;max-width:360px;` +
+                            `box-shadow:0 8px 24px rgba(0,0,0,.6);font-family:sans-serif;' ;` +
+                            `d.textContent=${JSON.stringify(out)};document.body.appendChild(d);` +
+                            `setTimeout(()=>d.remove(),5000);})()`
+                        ).catch(() => {});
+                    } catch {}
+                }},
+                { label: `Знайти "${p.selectionText.slice(0, 30)}"`,         click: () => createNewTab(win, p.selectionText) },
+                { type: 'separator' },
+            );
+        }
+
+        // ── Editable field ──────────────────────────────────────
+        if (p.isEditable) {
+            items.push(
+                { label: 'Вирізати',       enabled: p.editFlags.canCut,   click: () => view.webContents.cut()   },
+                { label: 'Копіювати',      enabled: p.editFlags.canCopy,  click: () => view.webContents.copy()  },
+                { label: 'Вставити',       enabled: p.editFlags.canPaste, click: () => view.webContents.paste() },
+                { label: 'Видалити',       enabled: p.editFlags.canDelete,click: () => view.webContents.delete()},
+                { type: 'separator' },
+                { label: 'Виділити все',   enabled: p.editFlags.canSelectAll, click: () => view.webContents.selectAll() },
+                { type: 'separator' },
+            );
+        }
+
+        // ── Page ────────────────────────────────────────────────
+        items.push(
+            { label: 'Зберегти сторінку як...', click: () => view.webContents.savePage(
+                require('path').join(app.getPath('downloads'), (view.webContents.getTitle() || 'page') + '.html'),
+                'HTMLComplete'
+            ).catch(() => {}) },
+            { label: 'Копіювати URL сторінки', click: () => clipboard.writeText(view.webContents.getURL()) },
+            { label: 'Переглянути код сторінки', click: () => createNewTab(win, 'view-source:' + view.webContents.getURL()) },
+            { type: 'separator' },
+            { label: 'Інструменти розробника', click: () => view.webContents.openDevTools() },
+        );
+
+        // Remove any trailing separators
+        while (items.length && items[items.length - 1].type === 'separator') items.pop();
+
+        Menu.buildFromTemplate(items).popup({ window: win });
+    });
+
+    // ── Find-in-page results → renderer ──────────────────────────
+    view.webContents.on('found-in-page', (_e2, result) => {
+        try { if (!win.isDestroyed()) win.webContents.send('find-result', result); } catch {}
+    });
+
+    // ── Keyboard shortcuts when BrowserView has focus ─────────────
+    // Without this, keys like F5 / Ctrl+R / Alt+Left are swallowed by the
+    // BrowserView and never reach the main-window renderer's keydown handler.
+    view.webContents.on('before-input-event', (event, input) => {
+        if (input.type !== 'keyDown') return;
+        const ctrl  = input.modifiers.includes('control');
+        const shift = input.modifiers.includes('shift');
+        const alt   = input.modifiers.includes('alt');
+        const key   = input.key;
+
+        // F5 / Ctrl+R → reload (or stop if loading)
+        if (key === 'F5' && !ctrl && !alt) {
+            event.preventDefault();
+            view.webContents.isLoading() ? view.webContents.stop() : view.webContents.reload();
+            return;
+        }
+        if (ctrl && !shift && key === 'r') {
+            event.preventDefault();
+            view.webContents.isLoading() ? view.webContents.stop() : view.webContents.reload();
+            return;
+        }
+        // Ctrl+Shift+R → hard reload
+        if (ctrl && shift && (key === 'R' || key === 'r')) {
+            event.preventDefault();
+            view.webContents.reloadIgnoringCache();
+            return;
+        }
+        // Alt+Left / Alt+Right → back / forward
+        if (alt && key === 'ArrowLeft') {
+            event.preventDefault();
+            if (view.webContents.canGoBack()) view.webContents.goBack();
+            return;
+        }
+        if (alt && key === 'ArrowRight') {
+            event.preventDefault();
+            if (view.webContents.canGoForward()) view.webContents.goForward();
+            return;
+        }
+        // Ctrl+T → new tab
+        if (ctrl && !shift && key === 't') {
+            event.preventDefault();
+            createNewTab(win);
+            return;
+        }
+        // Ctrl+W → close current tab
+        if (ctrl && !shift && key === 'w') {
+            event.preventDefault();
+            closeTab(win, tabId);
+            return;
+        }
+        // Ctrl+Shift+T → restore last closed tab
+        if (ctrl && shift && (key === 'T' || key === 't')) {
+            event.preventDefault();
+            try { if (!win.isDestroyed()) win.webContents.send('shortcut-restore-tab'); } catch {}
+            return;
+        }
+        // Ctrl+Tab → next tab
+        if (ctrl && !shift && key === 'Tab') {
+            event.preventDefault();
+            const ids = [...getTabs(win).keys()];
+            if (ids.length > 1) switchTab(win, ids[(ids.indexOf(tabId) + 1) % ids.length]);
+            return;
+        }
+        // Ctrl+Shift+Tab → previous tab
+        if (ctrl && shift && key === 'Tab') {
+            event.preventDefault();
+            const ids = [...getTabs(win).keys()];
+            if (ids.length > 1) switchTab(win, ids[(ids.indexOf(tabId) - 1 + ids.length) % ids.length]);
+            return;
+        }
+        // Ctrl+1..8 → switch to tab by index; Ctrl+9 → last tab
+        if (ctrl && key >= '1' && key <= '8') {
+            event.preventDefault();
+            const ids = [...getTabs(win).keys()];
+            switchTab(win, ids[Math.min(parseInt(key) - 1, ids.length - 1)]);
+            return;
+        }
+        if (ctrl && key === '9') {
+            event.preventDefault();
+            const ids = [...getTabs(win).keys()];
+            switchTab(win, ids[ids.length - 1]);
+            return;
+        }
+        // F12 / Ctrl+Shift+I → DevTools for the BrowserView
+        if (key === 'F12') {
+            event.preventDefault();
+            view.webContents.openDevTools();
+            return;
+        }
+        if (ctrl && shift && (key === 'I' || key === 'i')) {
+            event.preventDefault();
+            view.webContents.openDevTools();
+            return;
+        }
+        // Ctrl+F → show find bar
+        if (ctrl && !shift && key === 'f') {
+            event.preventDefault();
+            try { if (!win.isDestroyed()) win.webContents.send('shortcut-find'); } catch {}
+            return;
+        }
+        // Ctrl+L / Ctrl+K → focus address bar
+        if (ctrl && !shift && (key === 'l' || key === 'k')) {
+            event.preventDefault();
+            try { if (!win.isDestroyed()) win.webContents.send('shortcut-focus-address'); } catch {}
+            return;
+        }
+        // Ctrl+D → bookmark current page
+        if (ctrl && !shift && key === 'd') {
+            event.preventDefault();
+            try { if (!win.isDestroyed()) win.webContents.send('shortcut-bookmark'); } catch {}
+            return;
+        }
+        // Ctrl+H → history
+        if (ctrl && !shift && key === 'h') {
+            event.preventDefault();
+            try { if (!win.isDestroyed()) win.webContents.send('shortcut-history'); } catch {}
+            return;
+        }
+        // Ctrl+U → view source
+        if (ctrl && !shift && key === 'u') {
+            event.preventDefault();
+            createNewTab(win, 'view-source:' + view.webContents.getURL());
+            return;
+        }
+        // Ctrl+N → new window for same profile
+        if (ctrl && !shift && key === 'n') {
+            event.preventDefault();
+            const profile = getProfile(win);
+            if (profile) createWindow(profile, { fresh: true });
+            return;
+        }
+    });
+}
+
+function navigateTab(win, tabId, rawUrl) {
+    const tabs = getTabs(win);
+    const tab  = tabs.get(tabId);
+    if (!tab) return;
+
+    const url     = buildUrl(win, rawUrl);
+    const profile = getProfile(win);
+
+    if (!tab.view) {
+        const profileConfig = {
+            os:             profile.os || 'win11',
+            browserVersion: profile.browserVersion || 'chrome120',
+            fingerprint:    profile.fingerprint || { canvas: true, webgl: true, audioContext: true, geolocation: true },
+            dnt:            !!profile.dnt,
+            fonts:          profile.fonts !== false,
+            timezone:       profile.timezone || 'auto',
+            timezoneValue:  profile.timezoneValue || 'Europe/Kyiv',
+        };
+
+        const view = new BrowserView({
+            backgroundColor: '#121212',
+            webPreferences: {
+                preload:                path.join(__dirname, 'antidetect.js'),
+                contextIsolation:       false,
+                nodeIntegration:        false,
+                partition:              `persist:${profile.id}`,
+                webrtcIPHandlingPolicy: 'disable_non_proxied_udp',
+                additionalArguments:    [`--defis-profile=${encodeURIComponent(JSON.stringify(profileConfig))}`],
+            },
+        });
+        tab.view = view;
+        win.addBrowserView(view);
+        view.webContents.setUserAgent(buildUA(profile));
+        setupViewEvents(win, tabId, view);
+
+        // Auto-open DevTools when dev mode is enabled
+        if (globalConfig.devMode) {
+            view.webContents.once('dom-ready', () => {
+                if (!view.webContents.isDestroyed()) {
+                    view.webContents.openDevTools({ mode: 'detach' });
+                }
+            });
+        }
+
+        // Ensure CORS bypass + permissions are active for this session
+        configureSessionForExtensions(session.fromPartition(`persist:${profile.id}`));
+
+        if (tabId === getActiveId(win)) {
+            const overlayOpen = (windowOverlayCount.get(win.id) || 0) > 0;
+            if (!overlayOpen) view.setBounds(getViewBounds(win));
+            win.setTopBrowserView(view);
+        }
+    }
+
+    tab.view.webContents.loadURL(url);
+}
+
+function createNewTab(win, url) {
+    const tabId = ++tabCounter;
+    getTabs(win).set(tabId, { view: null });
+    windowActive.set(win.id, tabId);
+
+    if (url) {
+        navigateTab(win, tabId, url);
+    } else {
+        setActiveView(win, tabId);
+    }
+
+    win.webContents.send('tab-created',        { tabId, title: 'Нова вкладка', url: url || '' });
+    win.webContents.send('active-tab-changed', { tabId, url: url || '', canGoBack: false, canGoForward: false });
+    return tabId;
+}
+
+function switchTab(win, tabId) {
+    if (!getTabs(win).has(tabId)) return;
+    windowActive.set(win.id, tabId);
+    setActiveView(win, tabId);
+
+    const tab = getTabs(win).get(tabId);
+    const url = tab.view ? tab.view.webContents.getURL() : '';
+    win.webContents.send('active-tab-changed', {
+        tabId, url,
+        canGoBack:    tab.view ? tab.view.webContents.canGoBack()    : false,
+        canGoForward: tab.view ? tab.view.webContents.canGoForward() : false,
+    });
+
+    // Update CWS banner for the newly-active tab (navigation events won't re-fire on tab switch)
+    {
+        const cwsM = url.match(/chromewebstore\.google\.com\/detail\/[^/?#]*\/([a-z]{32})(?:[/?#]|$)/i);
+        if (cwsM) {
+            const extId    = cwsM[1].toLowerCase();
+            const rawTitle = tab.view?.webContents.getTitle() || '';
+            const name     = rawTitle.replace(/\s*[-–]\s*Chrome Web Store\s*$/i, '').trim() || extId;
+            win.webContents.send('cws-ext-detected', { extId, name });
+        } else {
+            win.webContents.send('cws-ext-detected', null);
+        }
+    }
+
+    const _swTab = getTabs(win).get(tabId);
+    if (_swTab?.view && !_swTab.view.webContents.isDestroyed()) {
+        const _prof = getProfile(win);
+        if (_prof) {
+            const _sess = session.fromPartition(`persist:${_prof.id}`);
+            dispatchTabEvent(_sess, 'onActivated',
+                { tabId: _swTab.view.webContents.id, windowId: win.id });
+        }
+    }
+}
+
+function closeTab(win, tabId) {
+    const tab = getTabs(win).get(tabId);
+    if (!tab) return;
+    if (tab.view) { win.removeBrowserView(tab.view); tab.view.webContents.destroy(); }
+    getTabs(win).delete(tabId);
+    win.webContents.send('tab-closed', { tabId });
+
+    if (getTabs(win).size === 0) {
+        createNewTab(win);
+    } else if (getActiveId(win) === tabId) {
+        const ids = Array.from(getTabs(win).keys());
+        switchTab(win, ids[ids.length - 1]);
+    }
+}
+
+// ── Window creation ───────────────────────────────────────────────
+function createWindow(profile, { fresh = false } = {}) {
+    if (!fresh && profileWindows.has(profile.id)) {
+        profileWindows.get(profile.id).focus();
+        return profileWindows.get(profile.id);
+    }
+
+    const saved  = savedWindowStates[profile.id];
+    const bounds = saved?.bounds || {};
+
+    const win = new BrowserWindow({
+        width:     bounds.width  || 1400,
+        height:    bounds.height || 900,
+        x:         bounds.x,
+        y:         bounds.y,
+        minWidth:  900,
+        minHeight: 600,
+        frame:     false,
+        backgroundColor: '#121212',
+        webPreferences: {
+            preload:          path.join(__dirname, 'preload.js'),
+            contextIsolation: true,
+            nodeIntegration:  false,
+        },
+    });
+
+    if (saved?.maximized) win.maximize();
+
+    windowProfiles.set(win.id, profile);
+    if (!fresh) profileWindows.set(profile.id, win);
+    windowTabs.set(win.id, new Map());
+    windowOverlayCount.set(win.id, 0);
+
+    applyProxy(profile);
+    setupDownloads(profile, win);
+
+    // Load Chrome extensions for this profile's session
+    loadExtensionsForProfile(profile).catch(() => {});
+
+    // Load cookies from server (async, best-effort)
+    loadCookiesForProfile(profile).catch(() => {});
+
+    // Save window state on move/resize (debounced)
+    let saveTimer = null;
+    const debouncedSave = () => {
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(() => saveWindowState(profile.id, win), 500);
+    };
+    // Update the active BrowserView bounds after any resize/maximize event
+    const resizeActiveView = () => {
+        const tabId = getActiveId(win);
+        if (tabId == null) return;
+        const tab = getTabs(win).get(tabId);
+        if (tab?.view && (windowOverlayCount.get(win.id) || 0) === 0)
+            tab.view.setBounds(getViewBounds(win));
+    };
+    win.on('resize',     () => { debouncedSave(); resizeActiveView(); });
+    win.on('move',       debouncedSave);
+    win.on('maximize',   () => { debouncedSave(); setTimeout(resizeActiveView, 30); });
+    win.on('unmaximize', () => { debouncedSave(); setTimeout(resizeActiveView, 30); });
+
+    win.on('close', () => {
+        // Save cookies before closing (sync-ish — fire & ignore errors)
+        saveCookiesForProfile(profile).catch(() => {});
+    });
+
+    win.on('closed', () => {
+        windowProfiles.delete(win.id);
+        if (!fresh) profileWindows.delete(profile.id);
+        windowTabs.delete(win.id);
+        windowActive.delete(win.id);
+        searchEngines.delete(win.id);
+        windowOverlayCount.delete(win.id);
+        windowNotepadOpen.delete(win.id);
+        windowAgentOpen.delete(win.id);
+        windowFindBarOpen.delete(win.id);
+        pendingUrls.delete(win.id);
+        agentModule.stopAgent(win);
+    });
+
+    win.loadFile(path.join(__dirname, 'index.html'));
+    return win;
+}
+
+function broadcastProfiles() {
+    BrowserWindow.getAllWindows().forEach(w => w.webContents.send('profiles-changed', profiles));
+}
+
+// ── Login window ──────────────────────────────────────────────────
+let loginWindow = null;
+
+function openLoginWindow() {
+    if (loginWindow && !loginWindow.isDestroyed()) { loginWindow.focus(); return; }
+
+    loginWindow = new BrowserWindow({
+        width:  420,
+        height: 560,
+        resizable:    false,
+        frame:        false,
+        center:       true,
+        backgroundColor: '#030303',
+        webPreferences: {
+            preload:          path.join(__dirname, 'login-preload.js'),
+            contextIsolation: true,
+            nodeIntegration:  false,
+        },
+    });
+
+    loginWindow.loadFile(path.join(__dirname, 'login.html'));
+    loginWindow.on('closed', () => { loginWindow = null; });
+}
+
+// ── Profile picker window ─────────────────────────────────────────
+let pickerWindow = null;
+
+function openProfilePickerWindow() {
+    if (pickerWindow && !pickerWindow.isDestroyed()) { pickerWindow.focus(); return; }
+
+    // Calculate number of columns + rows to size the window nicely
+    const cols = Math.min(4, Math.max(1, profiles.length + 1)); // +1 for "add" card
+    const rows = Math.ceil((profiles.length + 1) / cols);
+    const cardW = 148, cardH = 116, gap = 8, padX = 48, padY = 108;
+    const w = Math.max(340, Math.min(700, cols * (cardW + gap) - gap + padX));
+    const h = Math.max(260, Math.min(580, rows * (cardH + gap) - gap + padY));
+
+    pickerWindow = new BrowserWindow({
+        width:  w,
+        height: h,
+        resizable:    false,
+        frame:        false,
+        center:       true,
+        backgroundColor: '#030303',
+        webPreferences: {
+            preload:          path.join(__dirname, 'profile-picker-preload.js'),
+            contextIsolation: true,
+            nodeIntegration:  false,
+        },
+    });
+
+    pickerWindow.loadFile(path.join(__dirname, 'profile-picker.html'));
+    pickerWindow.on('closed', () => { pickerWindow = null; });
+}
+
+// ── Auth flow ─────────────────────────────────────────────────────
+async function startApp() {
+    EXTENSIONS_DIR  = path.join(app.getPath('userData'), 'defis-extensions');
+    fs.mkdirSync(EXTENSIONS_DIR, { recursive: true });
+    loadServerConfig();
+    loadWindowStates();
+
+    const savedToken = loadSavedToken();
+
+    // No token at all — must log in
+    if (!savedToken) {
+        openLoginWindow();
+        return;
+    }
+
+    // Token exists — verify it is still valid.
+    // On auth error (401/403) → clear token and show login.
+    // On network error → proceed offline so the browser still opens.
+    api.configure(serverConfig.serverUrl, savedToken);
+
+    try {
+        const authRes = await api.me();
+        if (authRes.status === 401 || authRes.status === 403) {
+            clearToken();
+            openLoginWindow();
+            return;
+        }
+    } catch {
+        // Server offline — proceed without auth check (offline mode)
+    }
+
+    await loadProfiles().catch(() => {});
+
+    // Ensure at least a placeholder profile so the window opens
+    // (only reached when server is offline and profiles can't be fetched)
+    if (profiles.length === 0) {
+        profiles = [{
+            id: 'default', name: 'Default', color: '#9d7cce',
+            proxy: { enabled: false, protocol: 'http', host: '', port: '', user: '', pass: '' },
+        }];
+    }
+
+    await loadGlobalConfig().catch(() => {});
+    preCleanGhostSWsFromDisk();
+    openProfilePickerWindow();
+
+    // Server health check every 30 s
+    checkServerHealth().catch(() => {});
+    setInterval(() => checkServerHealth().catch(() => {}), 30000);
+}
+
+// ── Login IPC ─────────────────────────────────────────────────────
+ipcMain.handle('login-get-server-url', () => serverConfig.serverUrl || 'http://localhost:3717');
+
+ipcMain.handle('login-attempt', async (_e, { serverUrl, email, password }) => {
+    const result = await api.login(serverUrl, email, password);
+    if (result.ok) {
+        // Save serverUrl if different
+        if (serverUrl && serverUrl !== serverConfig.serverUrl) {
+            serverConfig.serverUrl = serverUrl;
+            saveServerConfig();
+            api.configure(serverUrl, result.token);
+        }
+        saveToken(result.token);
+
+        // Load data and open profile picker BEFORE closing login window,
+        // otherwise window-all-closed fires and quits the app.
+        await loadProfiles();
+        await loadGlobalConfig();
+        preCleanGhostSWsFromDisk();
+        openProfilePickerWindow();
+
+        // Now safe to close login window
+        if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close();
+    }
+    return result;
+});
+
+// ── Profile picker IPC ────────────────────────────────────────────
+
+ipcMain.handle('picker-get-profiles', () => profiles);
+
+ipcMain.handle('picker-open-profile', async (_e, profileId) => {
+    const profile = profiles.find(p => p.id === profileId);
+    if (!profile) return { ok: false, error: 'Profile not found' };
+
+    // Open the browser window for this profile
+    createWindow(profile);
+
+    // Close the picker after a short delay so the window has time to appear
+    setTimeout(() => {
+        if (pickerWindow && !pickerWindow.isDestroyed()) pickerWindow.close();
+    }, 200);
+
+    return { ok: true };
+});
+
+ipcMain.on('picker-create-profile', (_e) => {
+    // Close picker and open settings for profile creation
+    // (reuse the existing profile manager modal in settings, or just close picker
+    //  and open the default profile until a dedicated create-profile UI exists)
+    const defaultProfile = profiles[0];
+    if (defaultProfile) createWindow(defaultProfile);
+    if (pickerWindow && !pickerWindow.isDestroyed()) pickerWindow.close();
+});
+
+ipcMain.on('picker-close', () => {
+    if (pickerWindow && !pickerWindow.isDestroyed()) pickerWindow.close();
+});
+
+// ── IPC ───────────────────────────────────────────────────────────
+
+// Init
+ipcMain.on('request-init', (e) => {
+    const win     = getWin(e);
+    const profile = getProfile(win);
+    e.sender.send('set-profile', profile);
+    e.sender.send('sync-status', { connected: serverConnected, lastSync: lastSyncTime });
+    if (getTabs(win).size === 0) {
+        const url = pendingUrls.get(win.id);
+        pendingUrls.delete(win.id);
+        createNewTab(win, url || null);
+    }
+});
+
+// Tabs
+ipcMain.on('new-tab',    (e, url)   => { const w = getWin(e); createNewTab(w, url); });
+ipcMain.on('switch-tab', (e, tabId) => { const w = getWin(e); switchTab(w, tabId); });
+ipcMain.on('close-tab',  (e, tabId) => { const w = getWin(e); closeTab(w, tabId); });
+ipcMain.on('navigate',   (e, { url }) => {
+    const w = getWin(e);
+    const t = getActiveId(w);
+    if (t != null) navigateTab(w, t, url);
+});
+
+// Navigation
+ipcMain.on('go-back', (e) => {
+    const tab = getTabs(getWin(e)).get(getActiveId(getWin(e)));
+    if (tab?.view?.webContents.canGoBack()) tab.view.webContents.goBack();
+});
+ipcMain.on('go-forward', (e) => {
+    const tab = getTabs(getWin(e)).get(getActiveId(getWin(e)));
+    if (tab?.view?.webContents.canGoForward()) tab.view.webContents.goForward();
+});
+ipcMain.on('reload', (e) => {
+    const tab = getTabs(getWin(e)).get(getActiveId(getWin(e)));
+    if (!tab?.view) return;
+    tab.view.webContents.isLoading() ? tab.view.webContents.stop() : tab.view.webContents.reload();
+});
+
+// Search engine
+ipcMain.on('set-search-engine', (e, engine) => searchEngines.set(getWin(e).id, engine));
+
+// ── Page screenshot for transparent menu overlay ─────────────────
+ipcMain.handle('capture-active-page', async (e) => {
+    const win  = getWin(e);
+    const view = getActiveBrowserView(win);
+    if (!view || view.webContents.isDestroyed()) return null;
+    try {
+        const img = await view.webContents.capturePage();
+        return img.toDataURL();
+    } catch { return null; }
+});
+
+// ── Overlay IPC ───────────────────────────────────────────────────
+ipcMain.on('overlay-open', (e) => {
+    const win   = getWin(e);
+    const count = (windowOverlayCount.get(win.id) || 0) + 1;
+    windowOverlayCount.set(win.id, count);
+    if (count === 1) overlayShow(win);
+});
+
+ipcMain.on('overlay-close', (e) => {
+    const win   = getWin(e);
+    const count = Math.max(0, (windowOverlayCount.get(win.id) || 0) - 1);
+    windowOverlayCount.set(win.id, count);
+    if (count === 0) overlayHide(win);
+});
+
+// ── Profiles IPC ─────────────────────────────────────────────────
+ipcMain.handle('get-profiles', () => profiles);
+
+ipcMain.handle('create-profile', async (_e, data) => {
+    const profile = await api.createProfile({
+        id:    genId(),
+        name:  (data.name || 'Профіль').trim(),
+        color: data.color || '#9d7cce',
+        proxy: data.proxy || { enabled: false, protocol: 'http', host: '', port: '', user: '', pass: '' },
+    });
+    if (profile) {
+        profiles.push(profile);
+        broadcastProfiles();
+    }
+    return profile;
+});
+
+ipcMain.handle('update-profile', async (_e, data) => {
+    const updated = await api.updateProfile(data);
+    if (updated) {
+        const idx = profiles.findIndex(p => p.id === updated.id);
+        if (idx >= 0) profiles[idx] = updated; else profiles.push(updated);
+        await applyProxy(updated);
+        broadcastProfiles();
+    }
+    return updated;
+});
+
+ipcMain.handle('delete-profile', async (e, id) => {
+    const callerProfile = getProfile(getWin(e));
+    if (callerProfile?.id === id) return { ok: false, reason: 'own' };
+    if (profiles.length <= 1)    return { ok: false, reason: 'last' };
+    const result = await api.deleteProfile(id);
+    if (result?.ok) {
+        profiles = profiles.filter(p => p.id !== id);
+        if (profileWindows.has(id)) profileWindows.get(id).close();
+        broadcastProfiles();
+    }
+    return result;
+});
+
+ipcMain.on('open-profile', (_e, profileId) => {
+    const profile = profiles.find(p => p.id === profileId);
+    if (profile) createWindow(profile);
+});
+
+// ── History IPC ───────────────────────────────────────────────────
+ipcMain.handle('get-history', async () => {
+    try { return await api.getHistory(100); } catch { return browserHistory.slice(0, 100); }
+});
+
+ipcMain.on('clear-history', async () => {
+    browserHistory.length = 0;
+    try { await api.clearHistory(); } catch {}
+});
+
+// ── Cache IPC ─────────────────────────────────────────────────────
+ipcMain.handle('clear-cache', async (e) => {
+    const profile = getProfile(getWin(e));
+    if (!profile) return false;
+    const sess = session.fromPartition(`persist:${profile.id}`);
+    await sess.clearCache();
+    await sess.clearStorageData({ storages: ['cookies','localstorage','sessionstorage','indexdb','cachestorage'] });
+    return true;
+});
+
+// ── Proxy check IPC ───────────────────────────────────────────────
+ipcMain.handle('check-proxy', async (_e, profileId) => {
+    const profile = profileId ? profiles.find(p => p.id === profileId) : null;
+    if (!profile) return { ok: false, error: 'Profile not found' };
+    await applyProxy(profile);
+    return checkProxyForProfile(profile);
+});
+
+// ── Navigation extras IPC ─────────────────────────────────────────
+ipcMain.on('hard-reload', (e) => {
+    const tab = getTabs(getWin(e)).get(getActiveId(getWin(e)));
+    if (tab?.view?.webContents) tab.view.webContents.reloadIgnoringCache();
+});
+
+ipcMain.on('view-source', (e) => {
+    const win = getWin(e);
+    const tab = getTabs(win).get(getActiveId(win));
+    if (tab?.view) createNewTab(win, 'view-source:' + tab.view.webContents.getURL());
+});
+
+// ── Find-in-page IPC ──────────────────────────────────────────────
+ipcMain.on('find-bar-open', (e) => {
+    const win = getWin(e);
+    windowFindBarOpen.set(win.id, true);
+    const view = getActiveBrowserView(win);
+    if (view && (windowOverlayCount.get(win.id) || 0) === 0) view.setBounds(getViewBounds(win));
+});
+
+ipcMain.on('find-bar-close', (e) => {
+    const win = getWin(e);
+    windowFindBarOpen.set(win.id, false);
+    const tab = getTabs(win).get(getActiveId(win));
+    if (tab?.view?.webContents) tab.view.webContents.stopFindInPage('clearSelection');
+    const view = getActiveBrowserView(win);
+    if (view && (windowOverlayCount.get(win.id) || 0) === 0) view.setBounds(getViewBounds(win));
+});
+
+ipcMain.on('find-in-page', (e, { query, options }) => {
+    const tab = getTabs(getWin(e)).get(getActiveId(getWin(e)));
+    if (tab?.view?.webContents && query) tab.view.webContents.findInPage(query, options || {});
+});
+
+// ── Bookmarks IPC ─────────────────────────────────────────────────
+ipcMain.handle('bookmarks-get', async (e) => {
+    const profile = getProfile(getWin(e));
+    if (!profile) return [];
+    return api.getBookmarks(profile.id).catch(() => []);
+});
+
+ipcMain.handle('bookmarks-add', async (e, { url, title }) => {
+    const profile = getProfile(getWin(e));
+    if (!profile || !url) return { ok: false };
+    await api.addBookmark(profile.id, { url, title: title || url });
+    return { ok: true };
+});
+
+ipcMain.handle('bookmarks-remove', async (e, { id }) => {
+    const profile = getProfile(getWin(e));
+    if (!profile) return { ok: false };
+    await api.removeBookmark(profile.id, id);
+    return { ok: true };
+});
+
+// ── Notepad panel IPC ─────────────────────────────────────────────
+ipcMain.on('notepad-open', (e) => {
+    const win = getWin(e);
+    windowNotepadOpen.set(win.id, true);
+    const view = getActiveBrowserView(win);
+    if (view && (windowOverlayCount.get(win.id) || 0) === 0) view.setBounds(getViewBounds(win));
+});
+
+ipcMain.on('notepad-close', (e) => {
+    const win = getWin(e);
+    windowNotepadOpen.set(win.id, false);
+    const view = getActiveBrowserView(win);
+    if (view && (windowOverlayCount.get(win.id) || 0) === 0) view.setBounds(getViewBounds(win));
+});
+
+// ── Agent panel IPC ───────────────────────────────────────────────
+ipcMain.on('agent-open', (e) => {
+    const win = getWin(e);
+    windowAgentOpen.set(win.id, true);
+    const view = getActiveBrowserView(win);
+    if (view && (windowOverlayCount.get(win.id) || 0) === 0) view.setBounds(getViewBounds(win));
+});
+
+ipcMain.on('agent-close', (e) => {
+    const win = getWin(e);
+    windowAgentOpen.set(win.id, false);
+    const view = getActiveBrowserView(win);
+    if (view && (windowOverlayCount.get(win.id) || 0) === 0) view.setBounds(getViewBounds(win));
+});
+
+ipcMain.on('agent-start', (e, { task }) => {
+    const win      = getWin(e);
+    const agentCfg = globalConfig?.agent || {};
+    const provider = agentCfg.provider || 'anthropic';
+    const apiKey   = provider === 'gemini' ? agentCfg.geminiApiKey : agentCfg.apiKey;
+
+    if (!apiKey) {
+        const label = provider === 'gemini' ? 'Gemini API ключ' : 'Anthropic API ключ';
+        win.webContents.send('agent-event', { type: 'error', text: `${label} не налаштовано. Відкрийте Налаштування → AI Агент.` });
+        return;
+    }
+
+    const defaultModel = provider === 'gemini' ? 'gemini-2.0-flash' : 'claude-sonnet-4-6';
+    const model   = (provider === 'gemini' ? agentCfg.geminiModel : agentCfg.model) || defaultModel;
+    const getView = () => getTabs(win).get(getActiveId(win))?.view;
+    agentModule.startAgent(win, getView, task, apiKey, model, provider);
+});
+
+ipcMain.handle('fetch-gemini-models', async (_e, { apiKey }) => {
+    try {
+        return { ok: true, models: await agentModule.fetchGeminiModels(apiKey) };
+    } catch (err) {
+        return { ok: false, error: err.message };
+    }
+});
+
+ipcMain.on('agent-stop', (e) => {
+    agentModule.stopAgent(getWin(e));
+});
+
+// ── Notes IPC ─────────────────────────────────────────────────────
+ipcMain.handle('notes-get', async (e, { profileId } = {}) => {
+    const pid = profileId || getProfile(getWin(e))?.id;
+    if (!pid) return [];
+    return api.getNotes(pid).catch(() => []);
+});
+
+ipcMain.handle('notes-save', async (e, note) => {
+    const profile = getProfile(getWin(e));
+    if (!profile) return null;
+    return api.saveNote(profile.id, note).catch(() => null);
+});
+
+ipcMain.handle('notes-delete', async (e, { id }) => {
+    const profile = getProfile(getWin(e));
+    if (!profile) return { ok: false };
+    await api.deleteNote(profile.id, id);
+    return { ok: true };
+});
+
+// ── Window controls IPC ───────────────────────────────────────────
+ipcMain.on('win-minimize', (e) => getWin(e).minimize());
+ipcMain.on('win-maximize', (e) => {
+    const w = getWin(e);
+    w.isMaximized() ? w.unmaximize() : w.maximize();
+});
+ipcMain.on('win-close', (e) => getWin(e).close());
+
+// ── Settings window ───────────────────────────────────────────────
+const settingsWindows    = new Map();
+const settingsWinProfile = new Map();
+
+ipcMain.on('open-settings', (e, profileId) => {
+    const callerWin     = getWin(e);
+    const callerProfile = getProfile(callerWin);
+    const targetId      = profileId || callerProfile?.id;
+
+    if (settingsWindows.has(targetId)) { settingsWindows.get(targetId).focus(); return; }
+
+    const swin = new BrowserWindow({
+        width: 1100, height: 720,
+        minWidth: 800, minHeight: 580,
+        backgroundColor: '#030303',
+        webPreferences: {
+            preload:          path.join(__dirname, 'settings-preload.js'),
+            contextIsolation: true,
+            nodeIntegration:  false,
+        },
+    });
+
+    settingsWinProfile.set(swin.id, targetId);
+    settingsWindows.set(targetId, swin);
+
+    swin.on('closed', () => {
+        settingsWinProfile.delete(swin.id);
+        settingsWindows.delete(targetId);
+    });
+
+    swin.loadFile(path.join(__dirname, 'setings.html'));
+
+    if (globalConfig.devMode) {
+        swin.webContents.once('dom-ready', () => {
+            if (!swin.isDestroyed()) swin.webContents.openDevTools({ mode: 'detach' });
+        });
+    }
+});
+
+ipcMain.handle('settings-get-init-profile', (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const id  = settingsWinProfile.get(win.id);
+    return profiles.find(p => p.id === id) || profiles[0] || null;
+});
+
+// ── Config IPC ────────────────────────────────────────────────────
+ipcMain.handle('get-config', () => globalConfig);
+ipcMain.handle('save-config', async (_e, d) => saveGlobalConfig(d));
+
+// ── Server URL IPC (from settings) ────────────────────────────────
+ipcMain.handle('get-server-url', () => serverConfig.serverUrl || 'http://localhost:3717');
+ipcMain.handle('save-server-url', async (_e, url) => {
+    serverConfig.serverUrl = url;
+    saveServerConfig();
+    api.configure(url, api.getToken());
+    return { ok: true };
+});
+
+// ── Admin IPC (for settings team section) ─────────────────────────
+ipcMain.handle('admin-get-users',           ()          => api.getUsers());
+ipcMain.handle('admin-create-user',         (_e, d)     => api.createUser(d.email, d.password, d.name, d.role));
+ipcMain.handle('admin-delete-user',         (_e, id)    => api.deleteUser(id));
+ipcMain.handle('admin-assign-profiles',     (_e, d)     => api.assignProfiles(d.userId, d.profileIds));
+ipcMain.handle('admin-get-logs',            ()          => api.getLogs());
+
+// ── Extensions IPC ────────────────────────────────────────────────
+
+// Install extension by Chrome Web Store ID
+ipcMain.handle('ext-install', async (_e, { profileId, extensionId }) => {
+    const result = await downloadExtension(extensionId);
+    if (!result.ok) return result;
+
+    const profile = profiles.find(p => p.id === profileId);
+    if (!profile) return { ok: false, error: 'Profile not found' };
+
+    const plugins    = JSON.parse(JSON.stringify(profile.plugins || {}));
+    const extensions = plugins.extensions || [];
+
+    if (!extensions.find(e => e.id === extensionId)) {
+        extensions.push({ id: extensionId, name: result.name, enabled: true, localPath: result.path });
+        plugins.extensions = extensions;
+        const updated = await api.updateProfile({ id: profileId, plugins });
+        if (updated) {
+            const idx = profiles.findIndex(p => p.id === profileId);
+            if (idx >= 0) profiles[idx] = updated;
+        }
+    }
+
+    // Load into active session immediately
+    const sess   = session.fromPartition(`persist:${profileId}`);
+    const loaded = new Set(sess.getAllExtensions().map(e => e.id));
+    if (!loaded.has(extensionId)) {
+        try { await sess.loadExtension(result.path, { allowFileAccess: true }); } catch {}
+    }
+
+    // Notify the profile window so it can refresh its extension list
+    const _profWin = profileWindows.get(profileId);
+    if (_profWin && !_profWin.isDestroyed()) {
+        _profWin.webContents.send('ext-installed', { id: extensionId, name: result.name });
+    }
+    // NOTE: We intentionally do NOT reload tabs here. Electron's loadExtension()
+    // injects content scripts into existing pages automatically. An additional
+    // reload would cause "already declared" SyntaxErrors from double injection.
+    // Users can press Ctrl+R if they need to refresh a specific page.
+
+    return { ok: true, id: extensionId, name: result.name, cached: !!result.cached };
+});
+
+// Remove extension from profile
+ipcMain.handle('ext-remove', async (_e, { profileId, extensionId }) => {
+    const profile = profiles.find(p => p.id === profileId);
+    if (!profile) return { ok: false };
+
+    const plugins    = JSON.parse(JSON.stringify(profile.plugins || {}));
+    plugins.extensions = (plugins.extensions || []).filter(e => e.id !== extensionId);
+
+    const updated = await api.updateProfile({ id: profileId, plugins });
+    if (updated) {
+        const idx = profiles.findIndex(p => p.id === profileId);
+        if (idx >= 0) profiles[idx] = updated;
+    }
+
+    // Unload from active session if the profile window is open
+    try {
+        const sess = session.fromPartition(`persist:${profileId}`);
+        sess.removeExtension(extensionId);
+    } catch {}
+
+    return { ok: true };
+});
+
+// Toggle extension enabled/disabled for profile
+ipcMain.handle('ext-toggle', async (_e, { profileId, extensionId, enabled }) => {
+    const profile = profiles.find(p => p.id === profileId);
+    if (!profile) return { ok: false };
+
+    const plugins    = JSON.parse(JSON.stringify(profile.plugins || {}));
+    const extensions = plugins.extensions || [];
+    const idx        = extensions.findIndex(e => e.id === extensionId);
+    if (idx >= 0) extensions[idx] = { ...extensions[idx], enabled };
+    plugins.extensions = extensions;
+
+    const updated = await api.updateProfile({ id: profileId, plugins });
+    if (updated) {
+        const pidx = profiles.findIndex(p => p.id === profileId);
+        if (pidx >= 0) profiles[pidx] = updated;
+    }
+    return { ok: true };
+});
+
+// List loaded extensions for a session (for UI status)
+ipcMain.handle('ext-list-loaded', (_e, profileId) => {
+    try {
+        const sess = session.fromPartition(`persist:${profileId}`);
+        return sess.getAllExtensions().map(e => ({ id: e.id, name: e.name }));
+    } catch { return []; }
+});
+
+// Get extension info for the toolbar button (icon, hasPopup, loaded status)
+ipcMain.handle('ext-get-for-profile', async (_e, profileId) => {
+    const profile = profiles.find(p => p.id === profileId);
+    if (!profile) return [];
+
+    const profileExts = (profile.plugins?.extensions || []).filter(e => e.enabled);
+    if (!profileExts.length) return [];
+
+    const sess          = session.fromPartition(`persist:${profileId}`);
+    const allLoaded     = sess.getAllExtensions();
+    // Build lookup maps by BOTH Electron ID and path (CWS ID ≠ Electron ID if manifest has no key field)
+    const loadedById    = new Map(allLoaded.map(e => [e.id,   e]));
+    const loadedByPath  = new Map(allLoaded.map(e => [e.path, e]));
+
+    return profileExts.map(ext => {
+        const inSession = (ext.localPath && loadedByPath.get(ext.localPath)) || loadedById.get(ext.id) || null;
+        let icon = null, hasPopup = false;
+        let name = ext.name;
+
+        // Read manifest from session path OR from localPath on disk (whichever is available)
+        const mfDir = inSession?.path || ext.localPath || null;
+        const onDisk = mfDir && fs.existsSync(path.join(mfDir, 'manifest.json'));
+
+        if (onDisk) {
+            try {
+                const mf = JSON.parse(fs.readFileSync(path.join(mfDir, 'manifest.json'), 'utf8'));
+                hasPopup = !!(mf.browser_action?.default_popup || mf.action?.default_popup);
+                name = resolveI18nString(mf.name, mfDir, mf.default_locale) || name;
+
+                const icons = mf.browser_action?.default_icon ?? mf.action?.default_icon ?? mf.icons ?? {};
+                const rel   = typeof icons === 'string'
+                    ? icons
+                    : (icons['16'] || icons['19'] || icons['32'] || icons['48'] || icons['128'] || Object.values(icons)[0]);
+                // Use chrome-extension:// URL only if already in session; else file:// path
+                if (rel) icon = inSession
+                    ? `chrome-extension://${inSession.id}/${rel}`
+                    : `file://${path.join(mfDir, rel)}`;
+            } catch {}
+        }
+
+        // Consider "loaded" = available (either in session OR exists on disk)
+        // electronId is the actual ID Electron assigned (may differ from CWS id)
+        return { id: ext.id, electronId: inSession?.id || null, name, loaded: !!(inSession || onDisk), icon, hasPopup };
+    });
+});
+
+// Helper: open a floating popup window loading a chrome-extension:// URL
+function openExtPopupWindow(popupUrl, profileId, parentWin) {
+    let x, y;
+    if (parentWin) {
+        const b = parentWin.getBounds();
+        x = b.x + b.width - 410;
+        y = b.y + 94;
+    }
+
+    const popup = new BrowserWindow({
+        width: 400, height: 600,
+        x, y,
+        frame: false, resizable: true,
+        alwaysOnTop: true, skipTaskbar: true,
+        // parent keeps the popup in front of the browser window on all platforms
+        ...(parentWin ? { parent: parentWin } : {}),
+        webPreferences: {
+            partition:        `persist:${profileId}`,
+            contextIsolation: false,
+            nodeIntegration:  false,
+            preload:          path.join(__dirname, 'ext-preload.js'),
+        },
+    });
+
+    popup.loadURL(popupUrl);
+
+    // F12 / Ctrl+Shift+I → DevTools for the extension popup
+    popup.webContents.on('before-input-event', (_e, input) => {
+        const ctrl = input.control || input.meta;
+        if (input.type !== 'keyDown') return;
+        if (input.key === 'F12' || (ctrl && input.shift && (input.key === 'I' || input.key === 'i'))) {
+            if (popup.webContents.isDevToolsOpened()) popup.webContents.closeDevTools();
+            else popup.webContents.openDevTools({ mode: 'detach' });
+        }
+    });
+
+    // Auto-size to content after JS runs
+    popup.webContents.once('did-finish-load', () => {
+        setTimeout(() => {
+            if (popup.isDestroyed()) return;
+            popup.webContents.executeJavaScript(
+                '[document.documentElement.scrollWidth || document.body.offsetWidth || 400,' +
+                ' document.documentElement.scrollHeight || document.body.offsetHeight || 500]'
+            ).then(([w, h]) => {
+                if (popup.isDestroyed()) return;
+                popup.setContentSize(
+                    Math.min(Math.max(w, 200), 800),
+                    Math.min(Math.max(h, 100), 600)
+                );
+            }).catch(() => {});
+        }, 200);
+    });
+
+    // Close when popup loses focus (delay so extension can initialise first).
+    // The blur listener is detached while an OAuth window is open — see
+    // ext-identity-auth-start / ext-identity-auth-end IPC messages below.
+    popup._defiAuthInProgress = false;
+    setTimeout(() => {
+        if (!popup.isDestroyed())
+            popup.on('blur', () => {
+                if (!popup.isDestroyed() && !popup._defiAuthInProgress) popup.close();
+            });
+    }, 600);
+
+    return popup;
+}
+
+// Open / trigger a Chrome extension action (popup OR onClicked background handler)
+ipcMain.handle('ext-open-popup', async (event, { profileId, extensionId }) => {
+    const parentWin = BrowserWindow.fromWebContents(event.sender);
+    const sess      = session.fromPartition(`persist:${profileId}`);
+
+    const profile = profiles.find(p => p.id === profileId);
+    const profExt = profile?.plugins?.extensions?.find(e => e.id === extensionId);
+    const lp      = profExt?.localPath || null;
+
+    // Find by PATH first (reliable even when Electron assigns a different ID than CWS ID)
+    let ext = (lp && sess.getAllExtensions().find(e => e.path === lp))
+           || sess.getAllExtensions().find(e => e.id === extensionId)
+           || null;
+
+    // On-demand load if not in session yet
+    if (!ext) {
+        if (lp && fs.existsSync(path.join(lp, 'manifest.json'))) {
+            try {
+                ext = await sess.loadExtension(lp, { allowFileAccess: true });
+            } catch {
+                // Already loaded under a different call — retry the path-based search
+                ext = sess.getAllExtensions().find(e => e.path === lp) || null;
+            }
+        }
+        if (!ext) return { ok: false, error: 'Extension not loaded in session' };
+    }
+
+    // ext.id is the ACTUAL Electron-assigned ID — use it for all chrome-extension:// URLs
+
+    let mf;
+    try { mf = JSON.parse(fs.readFileSync(path.join(ext.path, 'manifest.json'), 'utf8')); }
+    catch { return { ok: false, error: 'Cannot read manifest' }; }
+
+    // ── Case 1: extension has a popup page → open it ──────────────
+    const popupRelPath = mf.browser_action?.default_popup || mf.action?.default_popup;
+    if (popupRelPath) {
+        // Use ext.id (actual Electron ID) — may differ from the stored CWS extensionId
+        openExtPopupWindow(`chrome-extension://${ext.id}/${popupRelPath}`, profileId, parentWin);
+        return { ok: true };
+    }
+
+    // ── Case 2: no popup → dispatch onClicked to background page ──
+    const bgWc = findExtensionBackground(ext.id); // actual Electron ID
+    if (!bgWc || bgWc.isDestroyed()) return { ok: false, error: 'no_background' };
+
+    // Collect active-tab info so the handler gets useful context
+    let tabInfo = { id: -1, index: 0, windowId: -1, active: true, pinned: false, incognito: false, url: '', title: '' };
+    if (parentWin) {
+        const activeTabId = windowActive.get(parentWin.id);
+        const tab = windowTabs.get(parentWin.id)?.get(activeTabId);
+        if (tab?.view && !tab.view.webContents.isDestroyed()) {
+            tabInfo.url   = tab.view.webContents.getURL();
+            tabInfo.title = tab.view.webContents.getTitle();
+        }
+    }
+
+    // Intercept any window the background tries to open (window.open / chrome.windows.create)
+    // so we get a nice floating popup instead of a bare Electron BrowserWindow
+    bgWc.setWindowOpenHandler(({ url }) => {
+        setImmediate(() => openExtPopupWindow(url, profileId, parentWin));
+        return { action: 'deny' };
+    });
+
+    // Dispatch the action click event in the background page
+    try {
+        const result = await bgWc.executeJavaScript(`
+            (function() {
+                var _t = ${JSON.stringify(tabInfo)};
+                try {
+                    if (chrome.browserAction && chrome.browserAction.onClicked && chrome.browserAction.onClicked.dispatch) {
+                        chrome.browserAction.onClicked.dispatch(_t);
+                        return 'browserAction';
+                    }
+                    if (chrome.action && chrome.action.onClicked && chrome.action.onClicked.dispatch) {
+                        chrome.action.onClicked.dispatch(_t);
+                        return 'action';
+                    }
+                    return 'no_listener';
+                } catch(e) { return 'error:' + e.message; }
+            })()
+        `);
+        if (result === 'no_listener')    return { ok: false, error: 'no_listener' };
+        if (result.startsWith('error:')) return { ok: false, error: result.slice(6) };
+        return { ok: true };
+    } catch (e) {
+        return { ok: false, error: e.message };
+    }
+});
+
+// Scan locally-installed Chrome/Chromium/Brave for extensions the user can import.
+// Returns [{id, name, version, sourceDir, icon}]
+ipcMain.handle('ext-scan-chrome-profile', async () => {
+    const os = require('os');
+    const HOME = os.homedir();
+    const SEARCH_DIRS = [
+        path.join(HOME, '.config', 'google-chrome',     'Default', 'Extensions'),
+        path.join(HOME, '.config', 'chromium',           'Default', 'Extensions'),
+        path.join(HOME, '.config', 'BraveSoftware', 'Brave-Browser', 'Default', 'Extensions'),
+        path.join(HOME, '.config', 'google-chrome-beta', 'Default', 'Extensions'),
+        path.join(HOME, 'snap',   'chromium', 'common', 'chromium', 'Default', 'Extensions'),
+    ];
+
+    const found = [];
+    const seen  = new Set();
+
+    for (const extRoot of SEARCH_DIRS) {
+        if (!fs.existsSync(extRoot)) continue;
+        let entries;
+        try { entries = fs.readdirSync(extRoot); } catch { continue; }
+
+        for (const extId of entries) {
+            if (!/^[a-z]{32}$/.test(extId) || seen.has(extId)) continue;
+            const extBaseDir = path.join(extRoot, extId);
+            let versionDirs;
+            try { versionDirs = fs.readdirSync(extBaseDir).sort().reverse(); } catch { continue; }
+
+            for (const ver of versionDirs) {
+                const mfPath = path.join(extBaseDir, ver, 'manifest.json');
+                if (!fs.existsSync(mfPath)) continue;
+                try {
+                    const mf    = JSON.parse(fs.readFileSync(mfPath, 'utf8'));
+                    const srcDir = path.join(extBaseDir, ver);
+                    const name  = resolveI18nString(mf.name, srcDir, mf.default_locale) || extId;
+
+                    // Skip internal Chrome extensions (they have no meaningful action)
+                    if (name.startsWith('__MSG_') || !name) break;
+                    if (['nmmhkkegccagdldgiimedpiccmgmieda', 'pkedcjkdefgpdelpbcmbmeomcjbeemfm',
+                         'aapocclcgogkmnckokdopfmhonfmgoek'].includes(extId)) break; // Google built-ins
+
+                    // Icon: try 48 → 128 → 32 → 16
+                    const icons  = mf.browser_action?.default_icon ?? mf.action?.default_icon ?? mf.icons ?? {};
+                    const relIcon = typeof icons === 'string' ? icons
+                        : (icons['48'] || icons['128'] || icons['32'] || icons['16'] || Object.values(icons)[0]);
+                    let icon = null;
+                    if (relIcon) {
+                        const iconPath = path.join(srcDir, relIcon.replace(/^\//, ''));
+                        if (fs.existsSync(iconPath)) {
+                            const buf = fs.readFileSync(iconPath);
+                            const mime = iconPath.endsWith('.png') ? 'image/png' : 'image/webp';
+                            icon = `data:${mime};base64,${buf.toString('base64')}`;
+                        }
+                    }
+
+                    seen.add(extId);
+                    found.push({ id: extId, name, version: ver, sourceDir: srcDir, icon });
+                } catch {}
+                break;
+            }
+        }
+    }
+    return found;
+});
+
+// Copy an extension from a local Chrome profile directory into our extensions cache.
+// sourceDir is the versioned extension directory from the Chrome profile.
+ipcMain.handle('ext-install-from-local', async (_e, { profileId, extensionId, sourceDir }) => {
+    if (!sourceDir || !fs.existsSync(path.join(sourceDir, 'manifest.json'))) {
+        return { ok: false, error: 'Source directory or manifest not found' };
+    }
+
+    const destDir = path.join(EXTENSIONS_DIR, extensionId);
+    try {
+        // Remove stale destination so we always get fresh files
+        if (fs.existsSync(destDir)) fs.rmSync(destDir, { recursive: true, force: true });
+        fs.cpSync(sourceDir, destDir, { recursive: true, errorOnExist: false });
+    } catch (e) {
+        return { ok: false, error: `Copy failed: ${e.message}` };
+    }
+
+    patchExtensionManifest(destDir);
+
+    const mf   = JSON.parse(fs.readFileSync(path.join(destDir, 'manifest.json'), 'utf8'));
+    const name = resolveI18nString(mf.name, destDir, mf.default_locale) || extensionId;
+
+    // Add to profile extensions list
+    const profile = profiles.find(p => p.id === profileId);
+    if (!profile) return { ok: false, error: 'Profile not found' };
+
+    const plugins    = JSON.parse(JSON.stringify(profile.plugins || {}));
+    const extensions = plugins.extensions || [];
+    const existing   = extensions.findIndex(e => e.id === extensionId);
+    const entry      = { id: extensionId, name, enabled: true, localPath: destDir };
+    if (existing >= 0) extensions[existing] = entry;
+    else               extensions.push(entry);
+    plugins.extensions = extensions;
+
+    const updated = await api.updateProfile({ id: profileId, plugins });
+    if (updated) {
+        const idx = profiles.findIndex(p => p.id === profileId);
+        if (idx >= 0) profiles[idx] = updated;
+    }
+
+    // Load into active session
+    const sess   = session.fromPartition(`persist:${profileId}`);
+    // Remove old version if path changed
+    const oldExt = sess.getAllExtensions().find(e => e.id === extensionId || e.path === destDir);
+    if (oldExt) { try { sess.removeExtension(oldExt.id); } catch {} }
+    try { await sess.loadExtension(destDir, { allowFileAccess: true }); } catch {}
+
+    // Notify UI (avoid reloadAllTabs — Electron auto-injects content scripts, double reload = SyntaxErrors)
+    const profWin = profileWindows.get(profileId);
+    if (profWin && !profWin.isDestroyed()) profWin.webContents.send('ext-installed', { id: extensionId, name });
+
+    return { ok: true, id: extensionId, name };
+});
+
+// Open a new tab in the browser window that owns this extension.
+// Called by ext-preload.js chrome.tabs.create / chrome.windows.create override.
+ipcMain.handle('ext-open-new-tab', async (e, { url, active = true } = {}) => {
+    const senderUrl = (() => { try { return e.sender.getURL(); } catch { return ''; } })();
+
+    // Find which profile window owns this extension by matching extension ID in URL
+    let targetWin = null;
+    for (const [profileId, profWin] of profileWindows) {
+        if (!profWin || profWin.isDestroyed()) continue;
+        const sess = session.fromPartition(`persist:${profileId}`);
+        const matched = sess.getAllExtensions().some(ex => senderUrl.startsWith(`chrome-extension://${ex.id}/`));
+        if (matched) { targetWin = profWin; break; }
+    }
+    // Fallback: any focused browser window
+    if (!targetWin) targetWin = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows().find(w => windowProfiles.has(w.id)) || null;
+    if (!targetWin || targetWin.isDestroyed()) return { ok: false };
+
+    targetWin.webContents.send('ext-open-new-tab', { url, active });
+    return { ok: true };
+});
+
+// ── DevTools ──────────────────────────────────────────────────────
+ipcMain.on('open-devtools', (e) => {
+    const win   = getWin(e);
+    const tabId = getActiveId(win);
+    const tab   = getTabs(win).get(tabId);
+    if (tab?.view && !tab.view.webContents.isDestroyed()) {
+        tab.view.webContents.openDevTools({ mode: 'detach' });
+    }
+});
+
+// ── Dev Mode toggle ───────────────────────────────────────────────
+ipcMain.handle('toggle-dev-mode', async () => {
+    const enabled = !globalConfig.devMode;
+    await saveGlobalConfig({ devMode: enabled });
+
+    BrowserWindow.getAllWindows().forEach(win => {
+        // Browser tab views
+        if (windowProfiles.has(win.id)) {
+            getTabs(win).forEach(tab => {
+                if (!tab?.view || tab.view.webContents.isDestroyed()) return;
+                if (enabled) {
+                    tab.view.webContents.openDevTools({ mode: 'detach' });
+                } else if (tab.view.webContents.isDevToolsOpened()) {
+                    tab.view.webContents.closeDevTools();
+                }
+            });
+        }
+        // Settings windows (identified by having a profile entry in settingsWinProfile)
+        if (settingsWinProfile.has(win.id)) {
+            if (enabled && !win.isDestroyed()) {
+                win.webContents.openDevTools({ mode: 'detach' });
+            } else if (!enabled && win.webContents.isDevToolsOpened()) {
+                win.webContents.closeDevTools();
+            }
+        }
+    });
+
+    return { ok: true, devMode: enabled };
+});
+
+// ── Sync status IPC ───────────────────────────────────────────────────────────
+ipcMain.handle('get-sync-status', () => ({ connected: serverConnected, lastSync: lastSyncTime }));
+
+// ── Restart profile IPC ───────────────────────────────────────────────────────
+ipcMain.handle('restart-profile', async (e) => {
+    const win     = getWin(e);
+    const profile = getProfile(win);
+    if (!win || !profile) return { ok: false };
+    try {
+        await loadProfiles();
+        const updated = profiles.find(p => p.id === profile.id);
+        if (updated) Object.assign(profile, updated);
+    } catch {}
+    await loadCookiesForProfile(profile).catch(() => {});
+    await loadExtensionsForProfile(profile).catch(() => {});
+    reloadAllTabs(win);
+    win.webContents.send('set-profile', profile);
+    win.webContents.send('profile-restarted');
+    return { ok: true };
+});
+
+// ── Open extra window for same profile ────────────────────────────────────────
+ipcMain.handle('open-extra-window', async (e, { url } = {}) => {
+    const win     = getWin(e);
+    const profile = getProfile(win);
+    if (!profile) return { ok: false };
+    const newWin = createWindow(profile, { fresh: true });
+    if (url) pendingUrls.set(newWin.id, url);
+    return { ok: true };
+});
+
+// ── Translator IPC ────────────────────────────────────────────────────────────
+ipcMain.on('get-translator-config', (e) => {
+    e.returnValue = globalConfig.translator || { enabled: false, sourceLang: 'auto', targetLang: 'uk' };
+});
+
+ipcMain.handle('translate', async (_e, { text, sl, tl }) => {
+    if (!text || !tl) return null;
+    const src = sl || 'auto';
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${src}&tl=${tl}&dt=t&dt=ld&q=${encodeURIComponent(text)}`;
+    try {
+        const res  = await net.fetch(url, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36' },
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        // data[0] = array of [translated_chunk, original_chunk]
+        // data[2] = detected source language
+        const translation  = data[0]?.map(x => x[0]).filter(Boolean).join('') || null;
+        const detectedLang = data[2] || null;
+        return translation ? { translation, detectedLang } : null;
+    } catch { return null; }
+});
+
+// ── Extension IPC: active tab info for chrome.tabs.query override ─────────────
+// ext-preload.js calls this synchronously from extension pages to get the
+// real active BrowserView tab (which is invisible to Chromium's tab strip).
+ipcMain.on('ext-get-active-tab', (e) => {
+    // Find the browser window that owns this extension popup
+    const popupWin = BrowserWindow.fromWebContents(e.sender);
+    let profileWin = null;
+    if (popupWin) {
+        try { profileWin = popupWin.getParentWindow(); } catch {}
+    }
+    // Fall back to any browser window that has a profile
+    if (!profileWin) {
+        profileWin = BrowserWindow.getAllWindows().find(w => windowProfiles.has(w.id)) || null;
+    }
+    if (!profileWin) return (e.returnValue = null);
+
+    const tabId = getActiveId(profileWin);
+    const tab   = getTabs(profileWin).get(tabId);
+    if (!tab?.view || tab.view.webContents.isDestroyed()) return (e.returnValue = null);
+
+    const wc = tab.view.webContents;
+    e.returnValue = {
+        id:               wc.id,          // Electron webContents.id == Chrome tab ID here
+        url:              wc.getURL(),
+        title:            wc.getTitle(),
+        active:           true,
+        highlighted:      true,
+        selected:         true,
+        pinned:           false,
+        audible:          false,
+        discarded:        false,
+        autoDiscardable:  false,
+        mutedInfo:        { muted: false },
+        windowId:         profileWin.id,
+        index:            0,
+        status:           'complete',
+        incognito:        false,
+    };
+});
+
+// ── Extension IPC: script injection fallback ───────────────────────────────────
+// When chrome.scripting.executeScript / chrome.tabs.executeScript fails with
+// "Cannot access contents", ext-preload.js falls back to this handler which
+// injects via webContents.executeJavaScript() — no permission check.
+ipcMain.handle('ext-execute-script', async (_e, { tabId, func, args, code, files }) => {
+    if (!tabId) return [];
+    const wc = webContents.fromId(tabId);
+    if (!wc || wc.isDestroyed()) return [];
+    try {
+        let js;
+        if (func) {
+            const argStr = Array.isArray(args) && args.length
+                ? args.map(a => JSON.stringify(a)).join(',')
+                : '';
+            js = `(${func})(${argStr})`;
+        } else if (code) {
+            js = code;
+        } else {
+            return [];
+        }
+        const result = await wc.executeJavaScript(js, true);
+        return [{ result }];
+    } catch (err) {
+        return [{ error: { message: err.message } }];
+    }
+});
+
+// Popup signals that it's about to open an auth window (don't close on blur).
+ipcMain.on('ext-identity-auth-start', (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (win) win._defiAuthInProgress = true;
+});
+ipcMain.on('ext-identity-auth-end', (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (win) win._defiAuthInProgress = false;
+});
+
+// ── Extension OAuth: chrome.identity.launchWebAuthFlow ────────────
+// Opens a real browser window for the OAuth flow. Monitors navigation
+// for the chromiumapp.org redirect and returns the captured URL.
+ipcMain.handle('ext-identity-auth', (_e, { url, interactive, extensionId }) => {
+    if (!interactive) return Promise.resolve({ error: 'Non-interactive mode not supported' });
+    if (!url) return Promise.resolve({ error: 'No URL provided' });
+
+    return new Promise((resolve) => {
+        let resolved = false;
+
+        const authWin = new BrowserWindow({
+            width: 800, height: 700,
+            title: 'Sign In',
+            webPreferences: { contextIsolation: true, nodeIntegration: false },
+        });
+
+        // The redirect URI is https://{extensionId}.chromiumapp.org/...
+        const redirectBase = `https://${extensionId}.chromiumapp.org`;
+
+        function tryCapture(navUrl) {
+            if (!navUrl || resolved) return false;
+            if (navUrl.startsWith(redirectBase) ||
+                navUrl.startsWith(`http://${extensionId}.chromiumapp.org`)) {
+                resolved = true;
+                resolve({ url: navUrl });
+                setImmediate(() => { if (!authWin.isDestroyed()) authWin.close(); });
+                return true;
+            }
+            return false;
+        }
+
+        authWin.webContents.on('will-redirect', (e, u) => { if (tryCapture(u)) e.preventDefault(); });
+        authWin.webContents.on('will-navigate', (e, u) => { if (tryCapture(u)) e.preventDefault(); });
+        authWin.webContents.on('did-navigate',  (_e, u) => tryCapture(u));
+
+        authWin.on('closed', () => {
+            if (!resolved) resolve({ error: 'User cancelled authentication' });
+        });
+
+        authWin.loadURL(url);
+    });
+});
+
+// ── App lifecycle ─────────────────────────────────────────────────
+app.whenReady().then(startApp);
+
+app.on('window-all-closed', () => {
+    app.exit(0);
+});
+app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+        if (profiles.length > 0) createWindow(profiles[0]);
+        else openLoginWindow();
+    }
+});
